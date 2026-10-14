@@ -3,7 +3,7 @@ local req = request or http_request or (syn and syn.request)
 assert(req, "No request function available")
 
 local res = req({
-    Url = "https://raw.githubusercontent.com/ltseverydayyou/Open-Cheating-Network/refs/heads/main/Client/Main.lua",
+    Url = "https://gitlab.com/ltseverydayyou/Open-Cheating-Network/-/raw/main/Client/Main.lua",
     Method = "GET"
 })
 
@@ -741,7 +741,7 @@ end)
 local endpoint_url = "wss://sydney-nextel-heath-thriller.trycloudflare.com/axxum"
 do
     local ok, response = pcall(req, {
-        Url = "https://raw.githubusercontent.com/ltseverydayyou/Open-Cheating-Network/refs/heads/main/Client/endpoint.txt?na_endpoint=" .. tostring(os.time()),
+        Url = "https://gitlab.com/ltseverydayyou/Open-Cheating-Network/-/raw/main/Client/endpoint.txt?na_endpoint=" .. tostring(os.time()),
         Method = "GET"
     })
     if ok and type(response) == "table" then

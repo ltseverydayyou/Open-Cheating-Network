@@ -12,10 +12,11 @@ mkdir -p "$state"
 command -v flock >/dev/null || { echo 'Install flock with pkg install util-linux'; exit 1; }
 exec 9>"$state/tunnel.lock"
 flock -n 9 || { echo 'NA Chat tunnel is already running.'; exit 1; }
-for tool in cloudflared curl python glab; do
+for tool in cloudflared curl python gh; do
   command -v "$tool" >/dev/null || { echo "Missing command: $tool"; exit 1; }
 done
-test -r "$HOME/Open-Cheating-Network/tools/na_chat_publish.py" || { echo 'Run the host setup first.'; exit 1; }
+publisher="$(cd -- "$(dirname -- "$0")" && pwd -P)/na_chat_publish.py"
+test -r "$publisher" || { echo 'Run the host setup first.'; exit 1; }
 named=${NA_CHAT_URL:-}
 named=${named%/}
 if [ -n "$named" ]; then
@@ -90,7 +91,7 @@ while :; do
       if [ -z "$pubpid" ] && [ "$published" != "$endpoint" ] && (( SECONDS >= nextTry )) &&
          curl -fsS -m 4 "$origin/healthz" >/dev/null 2>&1 &&
          kill -0 "$pid" 2>/dev/null; then
-        python "$HOME/Open-Cheating-Network/tools/na_chat_publish.py" "$endpoint" 9>&- &
+        python "$publisher" "$endpoint" 9>&- &
         pubpid=$!
       fi
     else

@@ -12,16 +12,16 @@ from pathlib import Path
 endpoint = sys.argv[1]
 host = "ltseverydayyou"
 project = "Open-Cheating-Network"
-pages = f"https://{host}.gitlab.io/{project}/Client/endpoint.txt"
-file_api = f"projects/{host}%2F{project}/repository/files/Client%2Fendpoint.txt"
-updater = Path("/storage/emulated/0/Documents/GitLab/Update-GitLabPages.sh")
-checkout = Path.home() / project
-deploy_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GLAB_CHECK_UPDATE": "false"}
+pages = f"https://{host}.github.io/{project}/Client/endpoint.txt"
+file_api = f"repos/{host}/{project}/contents/Client/endpoint.txt"
+updater = Path("/storage/emulated/0/Documents/GitLab/Update-GitHubPages.sh")
+checkout = Path(__file__).resolve().parents[1]
+deploy_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
 
 
 def published():
     try:
-        with urllib.request.urlopen(pages, timeout=8) as response:
+        with urllib.request.urlopen(f"{pages}?v={time.time_ns()}", timeout=8) as response:
             return response.read(1024).decode().strip() == endpoint
     except (OSError, UnicodeError):
         return False
@@ -35,23 +35,23 @@ def verify_origin():
 
 def api(*args):
     return subprocess.check_output(
-        ["glab", "api", "--hostname", "gitlab.com", *args],
+        ["gh", "api", "--hostname", "github.com", *args],
         env=deploy_env,
-        timeout=15,
+        timeout=30,
     )
 
 
 def deploy():
     args = [
         "bash", str(updater), "--repo", str(checkout), "--branch", "main", "--pages-only",
-        "--timeout", "120", "--verify-seconds", "70",
+        "--timeout", "180", "--verify-seconds", "180",
     ]
     with subprocess.Popen(
         args, env=deploy_env, start_new_session=True
     ) as proc:
         try:
             if proc.wait() != 0:
-                raise SystemExit("GitLab Pages deployment failed.")
+                raise SystemExit("GitHub Pages deployment failed.")
         finally:
             if proc.poll() is None:
                 try:
@@ -86,9 +86,9 @@ if base64.b64decode(info["content"]).decode().strip() != endpoint:
     api(
         "-X", "PUT", file_api,
         "-f", "branch=main",
-        "-f", "content=" + endpoint + "\n",
-        "-f", "last_commit_id=" + info["last_commit_id"],
-        "-f", "commit_message=Update NA Chat tunnel endpoint",
+        "-f", "content=" + base64.b64encode((endpoint + "\n").encode()).decode("ascii"),
+        "-f", "sha=" + info["sha"],
+        "-f", "message=Update NA Chat tunnel endpoint",
     )
 
 deploy()
@@ -97,5 +97,5 @@ for _ in range(18):
         break
     time.sleep(5)
 else:
-    sys.exit("GitLab Pages still has the previous endpoint.")
+    sys.exit("GitHub Pages still has the previous endpoint.")
 print(f"NA Chat endpoint: {endpoint}")

@@ -1,4 +1,4 @@
-local IntegrationService = loadstring(request({Url = "https://ltseverydayyou.gitlab.io/Open-Cheating-Network/Client/Main.lua", Method = "Get"}).Body)()
+local IntegrationService = loadstring(request({Url = "https://ltseverydayyou.github.io/Open-Cheating-Network/Client/Main.lua", Method = "Get"}).Body)()
 
 IntegrationService.OnChatMessage.Event:Connect(function(username, message, timestamp)
     print(string.format("[%s]: %s", username, message))

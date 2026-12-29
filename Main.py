@@ -2,15 +2,33 @@ import os
 import json
 import time
 import asyncio
+import signal
 import urllib.parse
 import uuid
 import hashlib
 import unicodedata
+import math
+import re
 from collections import deque
 import tornado.httpclient
 import tornado.ioloop
 import tornado.web
 import tornado.websocket
+try:
+    import adaptive_roaming as roaming
+except ModuleNotFoundError as exc:
+    if exc.name != "adaptive_roaming":
+        raise
+    class DefaultNetwork:
+        @staticmethod
+        def presence_delay():
+            return 5.0
+
+        @staticmethod
+        def limited():
+            return False
+
+    roaming = DefaultNetwork()
 
 CONFIG = {
     "max_username_length": 50,
@@ -25,6 +43,7 @@ CONFIG = {
     "max_groups_per_user": 20,
     "max_chat_history": 1000,
     "max_admin_dm_history": 1000,
+    "max_mute_seconds": 30 * 24 * 60 * 60,
 }
 
 ADMIN_IDS = {
@@ -104,8 +123,23 @@ def _q4(items):
 _q5 = _q4(_q1)
 _q6 = _q4(_q2)
 
+_CONFUSABLES = {1072:"a",1077:"e",1086:"o",1088:"p",1089:"c",1093:"x",1110:"i",1112:"j",1109:"s",1091:"y",1281:"d",1211:"h",1231:"l",1307:"q",1309:"w",1141:"v",957:"v",953:"i",959:"o",961:"p",945:"a",949:"e",954:"k",964:"t",967:"x",965:"y",1010:"c",951:"n",956:"m",946:"b"}
+GROUP_ICONS = frozenset(("users", "message-circle", "hash", "gamepad-2", "star", "shield"))
+GROUP_BANNERS = frozenset(("none", "gradient", "waves", "grid"))
+GROUP_PERMISSIONS = (
+    "manage_group","manage_roles","manage_channels","invite_members","moderate_messages",
+    "timeout_members","kick_members","ban_members","manage_automod","view_audit","send_messages","view_channels",
+)
+GROUP_MAX_ROLES = 20
+GROUP_MAX_CHANNELS = 24
+GROUP_MAX_AUDIT = 120
+GROUP_MAX_AUTOMOD_WORDS = 32
+
+def _moderation_normalize(value):
+    return unicodedata.normalize("NFKD", sanitize_text(value or "", CONFIG["max_message_length"])).casefold().translate(_CONFUSABLES)
+
 def _q7(value):
-    text = unicodedata.normalize("NFKD", sanitize_text(value or "", CONFIG["max_message_length"])).casefold()
+    text = _moderation_normalize(value)
     out = []
     for ch in text:
         if unicodedata.combining(ch):
@@ -116,7 +150,7 @@ def _q7(value):
     return "".join(out)
 
 def _q10(value, terms):
-    text = unicodedata.normalize("NFKD", sanitize_text(value or "", CONFIG["max_message_length"])).casefold()
+    text = _moderation_normalize(value)
     tokens = []
     for ch in text:
         if unicodedata.combining(ch):
@@ -155,23 +189,116 @@ def _q8(value):
     normalized = _q7(value)
     if not normalized:
         return None
-    if any(term in normalized for term in _q5):
+    compact = re.sub(r"(.)\1+", r"\1", normalized)
+    if any(term in normalized or re.sub(r"(.)\1+", r"\1", term) in compact for term in _q5):
         return 1
-    if any(term in normalized for term in _q6) or _q10(value, _q6):
+    if any(term in normalized or re.sub(r"(.)\1+", r"\1", term) in compact for term in _q6) or _q10(value, _q6):
         return 2
     return None
 
 def _q9(handler, value):
-    username = getattr(handler, "username", None)
-    if username and user_data.get(username, {}).get("admin"):
-        return True
-    reason = _q8(value)
-    if reason == 1:
+    if _q8(value):
         handler.send_error_msg("Message blocked by NA Chat moderation", code="message_blocked")
         return False
-    if reason == 2:
+    return True
+
+def _validated_message(handler, value, max_length=None):
+    if not isinstance(value, str):
+        handler.send_error_msg("Message must be text", code="invalid_message")
+        return None
+    message = sanitize_text(value).strip()
+    if not message or not any(not ch.isspace() and unicodedata.category(ch) not in ("Cc", "Cf", "Cs") for ch in message):
+        handler.send_error_msg("Message cannot be empty", code="invalid_message")
+        return None
+    if len(message) > (max_length or CONFIG["max_message_length"]):
+        handler.send_error_msg("Message is too long", code="message_too_long")
+        return None
+    if not _q9(handler, message):
+        return None
+    return message
+
+def _valid_group_name(handler, value):
+    name = _validated_message(handler, value, CONFIG["max_group_name_length"])
+    if name is None:
+        return None
+    if any(unicodedata.category(ch) in ("Cc", "Cf") for ch in name) or "\n" in name:
+        handler.send_error_msg("Group name contains unsupported characters", code="invalid_group_name")
+        return None
+    return name
+
+def _group_icon(value):
+    if isinstance(value, str) and value in GROUP_ICONS:
+        return value
+    return None
+
+def _current_chat_session(handler):
+    username = getattr(handler, "username", None)
+    if not username:
+        return None
+    info = user_data.get(username)
+    if not info or info.get("connection") is not handler or connections.get(username) is not handler:
+        return None
+    return info
+
+def _rate_allow(handler, kind, limit, window):
+    now = time.monotonic()
+    info = _current_chat_session(handler)
+    if info is None:
+        return False
+    limits = info.setdefault("chat_rate", {})
+    recent = limits.setdefault(kind, deque())
+    while recent and recent[0] <= now - window:
+        recent.popleft()
+    if len(recent) >= limit:
+        handler.send_error_msg("Too many requests. Please wait a moment.", code="rate_limited", retryAfter=max(0.0, recent[0] + window - now))
+        return False
+    recent.append(now)
+    return True
+
+def _can_chat_write(handler):
+    info = _current_chat_session(handler)
+    if info is None:
+        handler.send_error_msg("Not registered")
+        return False
+    if info.get("hidden"):
+        handler.send_error_msg("Hidden users cannot send messages")
+        return False
+    if is_banned(handler.username) or is_hwid_banned(info.get("hwid")):
+        handler.send_error_msg("You are banned from NA Chat")
+        return False
+    mute_info = get_mute_info(handler.username)
+    if mute_info:
+        remaining = int(max(0, mute_info["until"] - time.time()))
+        message = f"You are muted in NA Chat ({remaining}s left)"
+        if mute_info["reason"]:
+            message += f" - {mute_info['reason']}"
+        handler.send_error_msg(message, code="muted", until=mute_info["until"], reason=mute_info["reason"])
         return False
     return True
+
+def _parse_mute_duration(raw, unit=None):
+    if raw is None or raw == "":
+        raw = 300
+    if isinstance(raw, bool):
+        return None
+    multipliers = {"s":1,"sec":1,"second":1,"seconds":1,"m":60,"min":60,"minute":60,"minutes":60,"h":3600,"hour":3600,"hours":3600,"d":86400,"day":86400,"days":86400}
+    if isinstance(raw, str):
+        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]+)?\s*", raw)
+        if not match:
+            return None
+        raw, suffix = match.groups()
+        if suffix and unit:
+            return None
+        unit = suffix or unit
+    if unit is not None and (not isinstance(unit,str) or unit.casefold() not in multipliers):
+        return None
+    try:
+        value = float(raw) * multipliers.get(unit.casefold() if unit else "s", 1)
+    except (ValueError,TypeError,OverflowError):
+        return None
+    if not math.isfinite(value) or value < 1 or value > CONFIG["max_mute_seconds"]:
+        return None
+    return int(math.ceil(value))
 
 def normalize_chat_color(value, default="78AAFF"):
     text = sanitize_text(value or "", 16).strip().lstrip("#").upper()
@@ -481,8 +608,8 @@ def get_user_list():
                 "subplaceName": "" if activity_hidden else sanitize_text(d.get("subplace_name") or "", CONFIG["max_game_name_length"]),
                 "placeId": None if activity_hidden else d.get("place_id"),
                 "jobId": None if activity_hidden else d.get("job_id"),
-                "executor": sanitize_text(d.get("executor") or "", CONFIG["max_executor_name_length"]),
-                "executorVersion": sanitize_text(d.get("executor_version") or "", CONFIG["max_executor_version_length"]),
+                "executor": "" if d.get("hidden") else d.get("executor",""),
+                "executorVersion": "",
                 "device": sanitize_text(d.get("device") or "", CONFIG["max_device_name_length"]),
             }
         )
@@ -515,10 +642,9 @@ def get_user_list_admin():
                 "subplaceName": sanitize_text(d.get("subplace_name") or "", CONFIG["max_game_name_length"]),
                 "placeId": d.get("place_id"),
                 "jobId": d.get("job_id"),
-                "executor": sanitize_text(d.get("executor") or "", CONFIG["max_executor_name_length"]),
-                "executorVersion": sanitize_text(d.get("executor_version") or "", CONFIG["max_executor_version_length"]),
+                "executor": "" if d.get("hidden") else d.get("executor",""),
+                "executorVersion": "",
                 "device": sanitize_text(d.get("device") or "", CONFIG["max_device_name_length"]),
-                "hwidFingerprint": (d.get("hwid") or "")[:16] or None,
             }
         )
     return result
@@ -722,7 +848,7 @@ def get_mute_list():
 def broadcast(obj, exclude=None):
     payload = dict(obj)
     payload.setdefault("timestamp", time.time())
-    msg = json.dumps(payload, ensure_ascii=False) + "\n"
+    msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     for name, ws in list(connections.items()):
         if exclude and name == exclude:
             continue
@@ -739,7 +865,7 @@ def broadcast_admin(obj):
         if info.get("connection") is not ws or not info.get("admin"):
             continue
         try:
-            ws.write_message(json.dumps(payload, ensure_ascii=False) + "\n")
+            ws.write_message(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
         except Exception:
             pass
 
@@ -750,7 +876,7 @@ def send_to_user(username, obj):
     payload = dict(obj)
     payload.setdefault("timestamp", time.time())
     try:
-        ws.write_message(json.dumps(payload, ensure_ascii=False) + "\n")
+        ws.write_message(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
         return True
     except Exception:
         return False
@@ -827,34 +953,330 @@ def _chat_record_can_modify(record, info):
         return False
     return _chat_record_owned_by(record, info) or bool(info.get("admin", False))
 
-def group_snapshot(group):
+def _group_reply_snapshot(record):
+    if not isinstance(record, dict):
+        return None
     return {
-        "id": group["id"],
-        "name": group["name"],
-        "owner": group["owner"],
-        "members": sorted(group["members"], key=str.lower),
-        "createdAt": group["created_at"],
-        "messages": list(group["messages"]),
+        "messageId": record.get("messageId"),
+        "username": record.get("from"),
+        "displayName": record.get("displayName") or "",
+        "userId": record.get("userId"),
+        "message": record.get("message") or "",
+        "edited": bool(record.get("edited")),
     }
 
+def _group_permission_map(value=None):
+    value = value if isinstance(value, dict) else {}
+    return {key: value.get(key) is True for key in GROUP_PERMISSIONS}
+
+def _group_everyone():
+    return {"id":"everyone","name":"Everyone","color":"9BA7B8","position":0,"permissions":_group_permission_map({"send_messages":True,"view_channels":True}),"fixed":True}
+
+def _group_init(group):
+    group.setdefault("description","")
+    group.setdefault("banner","none")
+    group.setdefault("bannerColor","263448")
+    group.setdefault("roles",{"everyone":_group_everyone()})
+    group["roles"].setdefault("everyone",_group_everyone())
+    group.setdefault("member_roles",{})
+    group.setdefault("channels",{})
+    group.setdefault("automod",{"words":[],"spamEnabled":False,"spamLimit":6})
+    group.setdefault("audit",deque(maxlen=GROUP_MAX_AUDIT))
+    group.setdefault("bans",{})
+    group.setdefault("timeouts",{})
+    return group
+
+def _group_features_v5(username):
+    return user_data.get(username,{}).get("group_features_v5") is True
+
+def _group_role_ids(group, username):
+    _group_init(group)
+    return ["everyone"] + [role for role in group["member_roles"].get(username,[]) if role!="everyone" and role in group["roles"]]
+
+def _group_permissions(group, username):
+    if username not in group["members"]:
+        return _group_permission_map()
+    if username == group["owner"]:
+        return {key:True for key in GROUP_PERMISSIONS}
+    result = _group_permission_map()
+    for role_id in _group_role_ids(group,username):
+        for key,value in group["roles"][role_id]["permissions"].items():
+            if key in result and value is True:
+                result[key]=True
+    return result
+
+def _group_rank(group, username):
+    if username == group["owner"]:
+        return 1000000
+    return max((int(group["roles"][rid].get("position",0)) for rid in _group_role_ids(group,username)),default=0)
+
+def _group_role_control(group, actor, role):
+    if actor==group["owner"]:
+        return True
+    if role.get("id") in _group_role_ids(group,actor) or int(role.get("position",0))>=_group_rank(group,actor):
+        return False
+    held=_group_permissions(group,actor)
+    return all(not value or held.get(key) for key,value in role.get("permissions",{}).items())
+
+def _group_target_control(group, actor, target):
+    return actor!=target and target!=group["owner"] and (actor==group["owner"] or _group_rank(group,target)<_group_rank(group,actor))
+
+def _group_timeout(group, username):
+    _group_init(group)
+    item=group["timeouts"].get(username)
+    if not item:
+        return None
+    if item.get("until",0)<=time.time():
+        group["timeouts"].pop(username,None)
+        return None
+    return item
+
+def _group_channel(group, channel_id):
+    _group_init(group)
+    if channel_id=="general":
+        return {"id":"general","name":"general","category":"","private":False,"roleIds":[],"memberNames":[],"messages":group["messages"],"fixed":True}
+    return group["channels"].get(channel_id)
+
+def _group_can_view(group, username, channel_id):
+    channel=_group_channel(group,channel_id)
+    if channel is None or username not in group["members"]:
+        return False
+    if username==group["owner"]:
+        return True
+    if not _group_permissions(group,username)["view_channels"]:
+        return False
+    if not channel["private"]:
+        return True
+    return username in channel["memberNames"] or bool(set(_group_role_ids(group,username)).intersection(channel["roleIds"]))
+
+def _group_can_send(group, username, channel_id):
+    return _group_can_view(group,username,channel_id) and _group_permissions(group,username)["send_messages"] and not _group_timeout(group,username)
+
+def _group_record(group, message_id, channel_id="general"):
+    channel=_group_channel(group,channel_id)
+    if not channel:
+        return None
+    return next((record for record in channel["messages"] if record.get("messageId")==message_id),None)
+
+def _group_owned_by(record, info):
+    if not isinstance(record, dict) or not isinstance(info, dict):
+        return False
+    return record.get("authorUsername",record.get("from"))==info.get("username") and record.get("authorUserId",record.get("userId"))==info.get("user_id")
+
+def _group_emit(group, payload, channel_id="general"):
+    for member in tuple(group["members"]):
+        if _group_can_view(group,member,channel_id) and (channel_id=="general" or _group_features_v5(member)):
+            send_to_user(member,payload)
+
+def _group_edit_payload(group, record, channel_id="general"):
+    payload=dict(record)
+    payload.update({"type":"group_message_edited" if channel_id=="general" else "group_channel_message_edited",
+        "groupId":group["id"],"groupName":group["name"],"channelId":channel_id,"username":record.get("from")})
+    return payload
+
+def _group_audit(group, action, actor, target=None, channel_id=None):
+    record={"action":action,"actor":actor,"target":sanitize_text(target or "",80),"timestamp":time.time()}
+    if channel_id:
+        record["channelId"]=channel_id
+    _group_init(group)["audit"].append(record)
+
+def _group_channel_snapshot(group, username, channel):
+    return {"id":channel["id"],"name":channel["name"],"category":channel.get("category",""),"private":channel["private"],
+        "roleIds":list(channel["roleIds"]),"memberNames":list(channel["memberNames"]),
+        "messages":list(channel["messages"]),"canSend":bool(_group_can_send(group,username,channel["id"])),
+        "fixed":channel["id"]=="general"}
+
+def group_snapshot(group, include_history=True, viewer=None):
+    _group_init(group)
+    common={"id":group["id"],"name":group["name"],"owner":group["owner"],
+        "memberCount":len(group["members"]),"icon":_group_icon(group.get("icon")) or "users",
+        "color":normalize_chat_color(group.get("color")),"description":group["description"],
+        "banner":group["banner"],"bannerColor":group["bannerColor"],"createdAt":group["created_at"]}
+    if not include_history or viewer not in group["members"]:
+        return dict(common,members=[],messages=[],channels=[])
+    if not _group_features_v5(viewer):
+        return dict(common,members=sorted(group["members"],key=str.lower),
+            messages=list(group["messages"]) if _group_can_view(group,viewer,"general") else [])
+    perms=_group_permissions(group,viewer)
+    channels=[]
+    for cid in ["general"]+list(group["channels"]):
+        if _group_can_view(group,viewer,cid):
+            channels.append(_group_channel_snapshot(group,viewer,_group_channel(group,cid)))
+    roles=sorted(group["roles"].values(),key=lambda role:(role["position"],role["id"]))
+    profiles={}
+    for name in group["members"]:
+        d=user_data.get(name)
+        if not user_data.get(viewer,{}).get("hidden") and d and connections.get(name) is d.get("connection") and not d.get("hidden") and not d.get("appearance_username"):
+            profiles[name]={"userId":d.get("user_id"),"displayName":d.get("display_name") or name}
+    snapshot=dict(common,memberProfiles=profiles,members=sorted(group["members"],key=str.lower),
+        messages=list(group["messages"]) if _group_can_view(group,viewer,"general") else [],
+        roles=roles,memberRoles={name:_group_role_ids(group,name)[1:] for name in sorted(group["members"],key=str.lower)},
+        permissions=perms,channels=channels)
+    if perms["manage_automod"]:
+        snapshot["automod"]=dict(group["automod"])
+    if perms["invite_members"]:
+        snapshot["pending"]=sorted(group.get("pending",set()),key=str.lower)
+    if perms["view_audit"]:
+        snapshot["audit"]=[row for row in group["audit"] if viewer==group["owner"] or ((not row.get("channelId") or _group_can_view(group,viewer,row["channelId"])) and (perms["invite_members"] or row.get("action") not in ("member_invite","invite_revoke")))]
+    if perms["ban_members"]:
+        snapshot["bans"]=list(group["bans"].values())
+    if perms["timeout_members"]:
+        snapshot["timeouts"]=[dict(item) for name in list(group["timeouts"]) if (item:=_group_timeout(group,name))]
+    self_timeout=_group_timeout(group,viewer)
+    if self_timeout:
+        snapshot["selfTimeout"]=dict(self_timeout)
+    return snapshot
+
 def groups_for_user(username):
-    return [
-        group_snapshot(group)
-        for group in group_chats.values()
-        if username in group["members"]
-    ]
+    return [group_snapshot(group,viewer=username) for group in group_chats.values() if username in group["members"]]
 
 def pending_groups_for_user(username):
-    return [
-        group_snapshot(group)
-        for group in group_chats.values()
-        if username in group.get("pending", set())
-    ]
+    return [group_snapshot(group,False) for group in group_chats.values() if username in group.get("pending",set())]
 
 def push_group_update(group):
-    snapshot = group_snapshot(group)
-    for member in group["members"]:
-        send_to_user(member, {"type": "group_updated", "group": snapshot})
+    for member in tuple(group["members"]):
+        send_to_user(member,{"type":"group_updated","group":group_snapshot(group,viewer=member)})
+
+def _group_actor(handler,data,permission=None,write=False,rate=False):
+    if write and not _can_chat_write(handler):
+        return None,None
+    info=_current_chat_session(handler)
+    if not info:
+        handler.send_error_msg("Not registered")
+        return None,None
+    group=group_chats.get(sanitize_text(data.get("groupId") or "",64))
+    if not group or handler.username not in group["members"]:
+        handler.send_error_msg("Group chat not found",code="group_not_found")
+        return None,None
+    _group_init(group)
+    if write and (timeout:=_group_timeout(group,handler.username)):
+        handler.send_error_msg("You are timed out in this group",code="group_timed_out",until=timeout["until"],reason=timeout.get("reason",""))
+        return None,None
+    if permission and not _group_permissions(group,handler.username).get(permission):
+        handler.send_error_msg("You do not have permission for this action",code="group_permission_denied")
+        return None,None
+    if rate and not _rate_allow(handler,"group_manage",16,15.0):
+        return None,None
+    return group,info
+
+def _group_valid_permissions(handler,value):
+    if not isinstance(value,dict) or any(key not in GROUP_PERMISSIONS or not isinstance(flag,bool) for key,flag in value.items()):
+        handler.send_error_msg("Invalid role permissions",code="group_role_invalid")
+        return None
+    return _group_permission_map(value)
+
+def _group_grant_allowed(group,actor,permissions):
+    held=_group_permissions(group,actor)
+    return actor==group["owner"] or all(not value or held.get(key) for key,value in permissions.items())
+
+def _group_valid_position(value):
+    if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or int(value)!=value or not 1<=int(value)<=1000:
+        return None
+    return int(value)
+
+def _group_find_member(group, target, pending=False):
+    if not isinstance(target,str):
+        return None
+    names=set(group["members"])
+    if pending:
+        names.update(group.get("pending",set()))
+    target=target.strip().casefold()
+    return next((name for name in names if name.casefold()==target),None)
+
+def _group_remove(group, member):
+    group["members"].discard(member)
+    group.setdefault("pending",set()).discard(member)
+    group["member_roles"].pop(member,None)
+    group["timeouts"].pop(member,None)
+    for channel in group["channels"].values():
+        channel["memberNames"]=[name for name in channel["memberNames"] if name!=member]
+    send_to_user(member,{"type":"group_removed","groupId":group["id"]})
+
+def _group_automod_allow(handler,group,message,channel_id):
+    settings=_group_init(group)["automod"]
+    normalized=_q7(message)
+    for word in settings["words"]:
+        term=_q7(word)
+        compact=re.sub(r"(.)\1+",r"\1",normalized)
+        if term and (term in normalized or len(term)>=4 and re.sub(r"(.)\1+",r"\1",term) in compact or _q10(message,[term])):
+            handler.send_error_msg("Message blocked by this group's AutoMod",code="group_automod_blocked")
+            _group_audit(group,"automod_block",handler.username,handler.username,channel_id)
+            schedule_state_save()
+            return False
+    if settings["spamEnabled"] and not _rate_allow(handler,"group_spam:"+group["id"],settings["spamLimit"],5.0):
+        _group_audit(group,"automod_spam",handler.username,handler.username,channel_id)
+        schedule_state_save()
+        return False
+    return True
+
+def _group_restore_settings(group,item):
+    _group_init(group)
+    group["description"]=sanitize_text(item.get("description") or "",180).strip()
+    group["banner"]=item.get("banner") if isinstance(item.get("banner"),str) and item.get("banner") in GROUP_BANNERS else "none"
+    group["bannerColor"]=normalize_chat_color(item.get("bannerColor"),"263448")
+    raw_roles=item.get("roles")
+    if isinstance(raw_roles,dict):
+        for role_id,role in list(raw_roles.items())[:GROUP_MAX_ROLES]:
+            if not isinstance(role,dict) or not isinstance(role_id,str) or not role_id or len(role_id)>64: continue
+            if role_id=="everyone":
+                group["roles"]["everyone"]["permissions"]=_group_permission_map(role.get("permissions"))
+                continue
+            position=_group_valid_position(role.get("position"))
+            name=sanitize_text(role.get("name") or "",CONFIG["max_group_name_length"]).strip()
+            if position and name:
+                group["roles"][role_id]={"id":role_id,"name":name,"color":normalize_chat_color(role.get("color")),"position":position,"permissions":_group_permission_map(role.get("permissions")),"fixed":False}
+    raw_assignments=item.get("member_roles")
+    if isinstance(raw_assignments,dict):
+        for name,ids in raw_assignments.items():
+            if name in group["members"] and name!=group["owner"] and isinstance(ids,list):
+                group["member_roles"][name]=list(dict.fromkeys(rid for rid in ids[:GROUP_MAX_ROLES] if isinstance(rid,str) and rid!="everyone" and rid in group["roles"]))
+    raw_channels=item.get("channels")
+    if isinstance(raw_channels,dict):
+        for cid,channel in list(raw_channels.items())[:GROUP_MAX_CHANNELS]:
+            if not isinstance(cid,str) or not cid or cid=="general" or len(cid)>64 or not isinstance(channel,dict):continue
+            name=sanitize_text(channel.get("name") or "",50).strip()
+            if not name:continue
+            messages=deque(maxlen=100)
+            for index,record in enumerate((channel.get("messages") or [])[-100:]):
+                if not isinstance(record,dict) or record.get("deleted"):continue
+                message=sanitize_text(record.get("message") or "",CONFIG["max_message_length"])
+                if message:
+                    row=dict(record,message=message)
+                    row["messageId"]=sanitize_text(row.get("messageId") or "",64).strip() or hashlib.sha256(f"{group['id']}:{cid}:{index}:{row.get('timestamp')}:{row.get('from')}".encode()).hexdigest()[:20]
+                    row.setdefault("reply",None);row.setdefault("edited",False);row.setdefault("editedAt",None)
+                    messages.append(row)
+            role_ids=channel.get("roleIds") if isinstance(channel.get("roleIds"),list) else []
+            member_names=channel.get("memberNames") if isinstance(channel.get("memberNames"),list) else []
+            group["channels"][cid]={"id":cid,"name":name,"category":sanitize_text(channel.get("category") or "",32).strip(),"private":channel.get("private") is True,"roleIds":list(dict.fromkeys(rid for rid in role_ids if isinstance(rid,str) and rid!="everyone" and rid in group["roles"])),"memberNames":list(dict.fromkeys(n for n in member_names if isinstance(n,str) and n in group["members"])),"messages":messages}
+    raw_auto=item.get("automod")
+    if isinstance(raw_auto,dict):
+        words=raw_auto.get("words")
+        if isinstance(words,list):
+            group["automod"]["words"]=[sanitize_text(w,32).strip() for w in words[:GROUP_MAX_AUTOMOD_WORDS] if isinstance(w,str) and _q7(w)]
+        group["automod"]["spamEnabled"]=raw_auto.get("spamEnabled") is True
+        limit=raw_auto.get("spamLimit")
+        if isinstance(limit,int) and not isinstance(limit,bool) and 3<=limit<=20:
+            group["automod"]["spamLimit"]=limit
+    for key in ("bans","timeouts"):
+        rows=item.get(key)
+        if isinstance(rows,dict):
+            for name,row in list(rows.items())[:200]:
+                if not isinstance(name,str) or not isinstance(row,dict) or name==group["owner"]:continue
+                if key=="timeouts" and (name not in group["members"] or not isinstance(row.get("until"),(int,float)) or not math.isfinite(row["until"]) or row["until"]<=time.time()):continue
+                group[key][name]=dict(row)
+    raw_audit=item.get("audit")
+    if isinstance(raw_audit,list):
+        for row in raw_audit[-GROUP_MAX_AUDIT:]:
+            if isinstance(row,dict):
+                group["audit"].append({key:row[key] for key in ("action","actor","target","timestamp","channelId") if key in row})
+
+def _group_state_settings(group):
+    _group_init(group)
+    return {"description":group["description"],"banner":group["banner"],"bannerColor":group["bannerColor"],
+        "roles":group["roles"],"member_roles":group["member_roles"],
+        "channels":{cid:dict(channel,messages=list(channel["messages"])) for cid,channel in group["channels"].items()},
+        "automod":group["automod"],"audit":list(group["audit"]),"bans":group["bans"],
+        "timeouts":{name:item for name in list(group["timeouts"]) if (item:=_group_timeout(group,name))}}
 
 def chat_history_snapshot():
     history = []
@@ -871,10 +1293,13 @@ def _serialize_state():
             "id": group["id"],
             "name": group["name"],
             "owner": group["owner"],
+            "icon": _group_icon(group.get("icon")) or "users",
+            "color": normalize_chat_color(group.get("color")),
             "members": sorted(group["members"], key=str.lower),
             "pending": sorted(group.get("pending", set()), key=str.lower),
             "created_at": group["created_at"],
             "messages": list(group["messages"]),
+            **_group_state_settings(group),
         })
 
     history = []
@@ -915,7 +1340,7 @@ def _serialize_state():
             known.append({"username": username, "hwid": digest, "user_id": user_id})
 
     return {
-        "version": 3,
+        "version": 5,
         "groups": groups,
         "admin_profiles": profiles,
         "chat_messages": history,
@@ -1057,12 +1482,16 @@ def _load_state():
             }
             pending.difference_update(members)
             messages = deque(maxlen=100)
-            for message in item.get("messages") or []:
+            for index, message in enumerate(item.get("messages") or []):
                 if isinstance(message, dict):
                     text = sanitize_text(message.get("message") or "", CONFIG["max_message_length"])
-                    if text:
+                    if text and not message.get("deleted"):
                         restored = dict(message)
                         restored["message"] = text
+                        restored["messageId"] = sanitize_text(restored.get("messageId") or "", 64).strip() or hashlib.sha256(f"{group_id}:{index}:{restored.get('timestamp')}:{restored.get('from')}".encode()).hexdigest()[:20]
+                        restored["edited"] = bool(restored.get("edited"))
+                        restored.setdefault("editedAt", None)
+                        restored.setdefault("reply", None)
                         messages.append(restored)
             try:
                 created_at = float(item.get("created_at") or time.time())
@@ -1072,11 +1501,14 @@ def _load_state():
                 "id": group_id,
                 "name": name,
                 "owner": owner,
+                "icon": _group_icon(item.get("icon")) or "users",
+                "color": normalize_chat_color(item.get("color")),
                 "members": members,
                 "pending": pending,
                 "created_at": created_at,
                 "messages": messages,
             }
+            _group_restore_settings(group_chats[group_id],item)
 
     loaded_history = payload.get("chat_messages") if isinstance(payload, dict) else None
     if isinstance(loaded_history, list):
@@ -1108,9 +1540,9 @@ def push_presence():
         if info.get("connection") is not ws or info.get("hidden"):
             continue
 
-        ws.send({"type": "user_list", "users": users})
+        ws.send_presence("user_list", users)
         if info.get("admin"):
-            ws.send({"type": "user_list_admin", "users": admins})
+            ws.send_presence("user_list_admin", admins)
 
 
 def _flush_presence():
@@ -1124,17 +1556,28 @@ def schedule_presence():
     if PRESENCE_UPDATE_HANDLE is not None:
         return
     PRESENCE_UPDATE_HANDLE = tornado.ioloop.IOLoop.current().call_later(
-        PRESENCE_UPDATE_DELAY,
+        roaming.presence_delay(),
         _flush_presence,
     )
 
 class IntegrationHandler(tornado.websocket.WebSocketHandler):
+    def get_compression_options(self):
+        return {}
+
+    def send_presence(self, kind, users):
+        encoded = json.dumps(users, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        digest = hashlib.sha256(encoded.encode()).digest()
+        prior = getattr(self, "_presence_digests", {})
+        if roaming.limited() and prior.get(kind) == digest:
+            return
+        prior[kind] = digest
+        self._presence_digests = prior
+        self.send({"type": kind, "users": users})
+
     def check_origin(self, origin):
         return True
 
     async def get(self):
-        # A normal GET is used by clients to detect that the service is alive
-        # before choosing the HTTP polling fallback.
         if self.request.headers.get("Upgrade", "").lower() != "websocket":
             self.set_status(426)
             self.set_header("Content-Type", "text/plain")
@@ -1171,6 +1614,10 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         t = obj.get("type") if isinstance(obj, dict) else None
         if t in ("user_list", "user_list_admin"):
             users = obj.get("users") or []
+            encoded = json.dumps(users, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            prior = getattr(self, "_presence_digests", {})
+            prior[t] = hashlib.sha256(encoded.encode()).digest()
+            self._presence_digests = prior
             try:
                 total = len(users)
             except Exception:
@@ -1189,14 +1636,14 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
                     chunk["snapshotId"] = snapshot_id
                     chunk["timestamp"] = snapshot_time
                     try:
-                        self.write_message(json.dumps(chunk, ensure_ascii=False) + "\n")
+                        self.write_message(json.dumps(chunk, ensure_ascii=False, separators=(",", ":")) + "\n")
                     except Exception:
                         pass
                 return
         payload = dict(obj)
         payload.setdefault("timestamp", time.time())
         try:
-            self.write_message(json.dumps(payload, ensure_ascii=False) + "\n")
+            self.write_message(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
         except Exception:
             pass
 
@@ -1302,8 +1749,8 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         root_place_id = coerce_user_id(data.get("rootPlaceId"))
         place_id = coerce_user_id(data.get("placeId"))
         job_id = sanitize_text(data.get("jobId") or "", 128).strip()
-        executor_name = sanitize_text(data.get("executor") or "", CONFIG["max_executor_name_length"]).strip()
-        executor_version = sanitize_text(data.get("executorVersion") or "", CONFIG["max_executor_version_length"]).strip()
+        executor_name = ""
+        executor_version = ""
         device_type = sanitize_text(data.get("device") or "", CONFIG["max_device_name_length"]).strip().lower()
         if device_type not in ("mobile", "desktop", "console", "unknown"):
             device_type = "unknown"
@@ -1311,7 +1758,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         chat_color2 = normalize_optional_chat_color(data.get("chatColor2"))
         if chat_color2 == chat_color:
             chat_color2 = None
-        hwid_hash = normalize_hwid(data.get("hwid"))
+        hwid_hash = None
 
         if len(raw_game) > CONFIG["max_game_name_length"]:
             raw_game = raw_game[: CONFIG["max_game_name_length"]]
@@ -1381,16 +1828,11 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
                 pass
             return
 
-        if is_hwid_banned(hwid_hash):
-            self.send_error_msg("This device is HWID banned from NA Chat", code="hwid_banned")
-            try:
-                self.close(4003, "HWID banned from NA Chat")
-            except Exception:
-                pass
+        prior=known_hwids.get(username.lower())
+        if isinstance(prior,dict) and prior.get("user_id")==user_id and is_hwid_banned(prior.get("hwid")):
+            self.send_error_msg("This account has an existing ban",code="hwid_banned")
+            self.close(4003,"Banned from NA Chat")
             return
-
-        if hwid_hash and remember_hwid(username, hwid_hash, user_id):
-            schedule_state_save()
 
         if username in connections and connections[username] is not self:
             existing = user_data.get(username, {})
@@ -1426,6 +1868,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             chat_color2=chat_color2,
             hwid_hash=hwid_hash,
         )
+        user_data[username]["group_features_v5"]=data.get("groupFeaturesV5") is True
         schedule_presence()
 
         self.send(
@@ -1483,33 +1926,13 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             self.send({"type": "group_invite", "group": group})
 
     def handle_chat(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
+        if not _can_chat_write(self):
             return
-        info = user_data.get(self.username, {})
-        if info.get("connection") is not self:
-            self.send_error_msg("Not registered")
+        if not _rate_allow(self, "message", 12, 10.0):
             return
-        if info.get("hidden"):
-            self.send_error_msg("Hidden users cannot send messages")
-            return
-        if is_banned(self.username):
-            self.send_error_msg("You are banned from NA Chat")
-            return
-        mute_info = get_mute_info(self.username)
-        if mute_info:
-            remaining = int(max(0, mute_info["until"] - time.time()))
-            msg = f"You are muted in NA Chat ({remaining}s left)"
-            if mute_info["reason"]:
-                msg += f" - {mute_info['reason']}"
-            self.send_error_msg(msg, code="muted", until=mute_info["until"], reason=mute_info["reason"])
-            return
-
-        msg = sanitize_text((data.get("message") or "").strip(), CONFIG["max_message_length"])
-        if not msg:
-            self.send_error_msg("Message cannot be empty")
-            return
-        if not _q9(self, msg):
+        info = user_data[self.username]
+        msg = _validated_message(self, data.get("message"))
+        if msg is None:
             return
 
         reply = None
@@ -1552,26 +1975,55 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         schedule_state_save()
 
     def handle_edit_message(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
+        if not _can_chat_write(self) or not _rate_allow(self, "mutation", 12, 10.0):
             return
-        info = user_data.get(self.username, {})
-        if info.get("connection") is not self:
-            self.send_error_msg("Not registered")
-            return
+        info = user_data[self.username]
         message_id = sanitize_text(data.get("messageId") or "", 64).strip()
+        group_id = sanitize_text(data.get("groupId") or "", 64).strip()
+        if group_id:
+            group, _ = _group_actor(self,data,write=True)
+            if not group:
+                return
+            channel_id=sanitize_text(data.get("channelId") or "general",64)
+            if not _group_can_send(group,self.username,channel_id) or channel_id!="general" and not _group_features_v5(self.username):
+                self.send_error_msg("Room not available",code="group_channel_denied")
+                return
+            channel=_group_channel(group,channel_id)
+            record = _group_record(group, message_id,channel_id)
+            if not record:
+                self.send_error_msg("Message not found", code="message_not_found")
+                return
+            if not _group_owned_by(record, info):
+                self.send_error_msg("You are not allowed to edit this message", code="message_not_owned")
+                return
+            message = _validated_message(self, data.get("message"))
+            if message is None:
+                return
+            if message == record.get("message"):
+                return
+            if not _group_automod_allow(self,group,message,channel_id):
+                return
+            record["message"] = message
+            record["edited"] = True
+            record["editedAt"] = time.time()
+            for item in channel["messages"]:
+                if isinstance(item.get("reply"), dict) and item["reply"].get("messageId") == message_id:
+                    item["reply"] = _group_reply_snapshot(record)
+            _group_emit(group, _group_edit_payload(group, record,channel_id),channel_id)
+            push_group_update(group)
+            schedule_state_save()
+            return
         record = chat_messages.get(message_id)
         if not record or record.get("deleted"):
             self.send_error_msg("Message not found", code="message_not_found")
             return
-        if not _chat_record_can_modify(record, info):
+        if not _chat_record_owned_by(record, info):
             self.send_error_msg("You are not allowed to edit this message", code="message_not_owned")
             return
-        message = sanitize_text((data.get("message") or "").strip(), CONFIG["max_message_length"])
-        if not message:
-            self.send_error_msg("Message cannot be empty")
+        message = _validated_message(self, data.get("message"))
+        if message is None:
             return
-        if not _q9(self, message):
+        if message == record.get("message"):
             return
         record["message"] = message
         record["edited"] = True
@@ -1580,14 +2032,50 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         schedule_state_save()
 
     def handle_delete_message(self, data):
-        if not self.username:
+        info = _current_chat_session(self)
+        if not info:
             self.send_error_msg("Not registered")
             return
-        info = user_data.get(self.username, {})
-        if info.get("connection") is not self:
-            self.send_error_msg("Not registered")
+        if not _rate_allow(self, "mutation", 12, 10.0):
             return
         message_id = sanitize_text(data.get("messageId") or "", 64).strip()
+        group_id = sanitize_text(data.get("groupId") or "", 64).strip()
+        if group_id:
+            group,_=_group_actor(self,data)
+            if not group:
+                return
+            channel_id=sanitize_text(data.get("channelId") or "general",64)
+            if not _group_can_view(group,self.username,channel_id) or channel_id!="general" and not _group_features_v5(self.username):
+                self.send_error_msg("Room not available",code="group_channel_denied")
+                return
+            channel=_group_channel(group,channel_id)
+            record = _group_record(group,message_id,channel_id)
+            if not record:
+                self.send_error_msg("Message not found",code="message_not_found")
+                return
+            own=_group_owned_by(record,info)
+            author=record.get("authorUsername",record.get("from"))
+            if not own and not (_group_permissions(group,self.username)["moderate_messages"] and _group_target_control(group,self.username,author) and not _group_timeout(group,self.username)):
+                self.send_error_msg("You are not allowed to delete this message",code="message_not_owned")
+                return
+            channel["messages"].remove(record)
+            if not own:
+                _group_audit(group,"message_delete",self.username,message_id,channel_id)
+            for item in channel["messages"]:
+                if isinstance(item.get("reply"), dict) and item["reply"].get("messageId") == message_id:
+                    item["reply"] = None
+            _group_emit(group, {
+                "type": "group_message_deleted" if channel_id=="general" else "group_channel_message_deleted",
+                "groupId": group_id,
+                "channelId": channel_id,
+                "messageId": message_id,
+                "username": record.get("from"),
+                "userId": record.get("userId"),
+                "timestamp": time.time(),
+            },channel_id)
+            push_group_update(group)
+            schedule_state_save()
+            return
         record = chat_messages.get(message_id)
         if not record or record.get("deleted"):
             self.send_error_msg("Message not found", code="message_not_found")
@@ -1679,75 +2167,73 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         self.send({"type": "chat_color_updated", "chatColor": color, "chatColor2": color2})
 
     def handle_typing(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
+        info = _current_chat_session(self)
+        if not info or info.get("hidden") or is_banned(self.username) or get_mute_info(self.username):
             return
-        info = user_data.get(self.username, {})
-        if info.get("hidden"):
-            return
-        is_typing = bool(data.get("is_typing", False))
+        is_typing = data.get("is_typing") is True
         scope = sanitize_text(data.get("scope") or "global", 64)
-        now = time.monotonic()
-        state = (is_typing, scope)
-        previous_state = info.get("typing_state")
-        previous_time = float(info.get("typing_broadcast_at") or 0.0)
-        if state == previous_state and now - previous_time < 0.5:
+        if scope == "global":
+            recipients = None
+        elif scope.startswith("group:"):
+            group_id, _, channel_id=scope[6:].partition(":")
+            channel_id=channel_id or "general"
+            group=group_chats.get(group_id)
+            if not group or not _group_can_send(group,self.username,channel_id) or channel_id!="general" and not _group_features_v5(self.username):
+                return
+            recipients=[name for name in group["members"] if _group_can_view(group,name,channel_id) and (channel_id=="general" or _group_features_v5(name))]
+        elif scope.startswith("dm:"):
+            target = find_online_username(scope[3:])
+            if not target or target == self.username:
+                return
+            recipients = (target,)
+        else:
             return
-        info["typing_state"] = state
-        info["typing_broadcast_at"] = now
-        broadcast({"type": "typing", "username": self.username, "is_typing": is_typing, "scope": scope}, exclude=self.username)
+        now = time.monotonic()
+        states = info.setdefault("typing_states", {})
+        previous_state, previous_time = states.get(scope, (None, 0.0))
+        if now - previous_time < 0.5 and previous_state == is_typing:
+            return
+        if not _rate_allow(self, "typing", 12, 10.0):
+            return
+        if len(states) >= 50 and scope not in states:
+            states.pop(next(iter(states)), None)
+        states[scope] = (is_typing, now)
+        payload = {"type": "typing", "username": self.username, "is_typing": is_typing, "scope": scope}
+        if recipients is None:
+            broadcast(payload, exclude=self.username)
+        else:
+            for recipient in recipients:
+                if recipient != self.username:
+                    send_to_user(recipient, payload)
 
     def handle_private_chat(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
+        if not _can_chat_write(self) or not _rate_allow(self, "message", 12, 10.0):
             return
-        if user_data.get(self.username, {}).get("hidden"):
-            self.send_error_msg("Hidden users cannot send private messages")
+        message = _validated_message(self, data.get("message"))
+        if message is None:
             return
-        if is_banned(self.username):
-            self.send_error_msg("You are banned from NA Chat")
+        raw_target = data.get("target")
+        if not isinstance(raw_target, (str, int)) or isinstance(raw_target, bool):
+            self.send_error_msg("Target is required for private message")
             return
-        mute_info = get_mute_info(self.username)
-        if mute_info:
-            remaining = int(max(0, mute_info["until"] - time.time()))
-            msg = f"You are muted in NA Chat ({remaining}s left)"
-            if mute_info["reason"]:
-                msg += f" - {mute_info['reason']}"
-            self.send_error_msg(msg, code="muted", until=mute_info["until"], reason=mute_info["reason"])
-            return
-
-        message = sanitize_text((data.get("message") or "").strip(), CONFIG["max_message_length"])
-        target = (data.get("target") or "").strip()
-
-        if not message:
-            self.send_error_msg("Message cannot be empty")
-            return
-        if not _q9(self, message):
-            return
-        if len(message) > CONFIG["max_message_length"]:
-            self.send_error_msg("Message too long")
-            return
+        target = sanitize_text(raw_target, CONFIG["max_username_length"]).strip()
         if not target:
             self.send_error_msg("Target is required for private message")
             return
-        if target == self.username:
+        resolved_target = find_online_username(target)
+        if not resolved_target:
+            self.send_error_msg("User is not online", code="private_target_offline")
+            return
+        if resolved_target == self.username:
             self.send_error_msg("Cannot send private message to yourself")
             return
-
-        resolved_target = find_online_username(target) or target
         stamp = time.time()
         payload = {"type": "private_chat", "from": self.username, "to": resolved_target, "message": message, "timestamp": stamp}
-        send_to_user(self.username, payload)
         if not send_to_user(resolved_target, payload):
-            self.send_error_msg(f"User '{target}' is not online")
+            self.send_error_msg("User is not online", code="private_target_offline")
             return
-
-        audit = {
-            "from": self.username,
-            "to": resolved_target,
-            "message": message,
-            "timestamp": stamp,
-        }
+        send_to_user(self.username, payload)
+        audit = {"from": self.username, "to": resolved_target, "message": "Direct message (content private)", "timestamp": stamp}
         admin_dm_history.append(audit)
         broadcast_admin({"type": "admin_dm", **audit})
 
@@ -1755,28 +2241,23 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         if not self.username:
             self.send_error_msg("Not registered")
             return
+        if not _rate_allow(self,"group_list",8,10.0):
+            return
         self.send({"type": "group_list", "groups": groups_for_user(self.username)})
 
     def handle_group_create(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
+        if not _can_chat_write(self) or not _rate_allow(self, "group_manage", 8, 15.0):
             return
-        if user_data.get(self.username, {}).get("hidden"):
-            self.send_error_msg("Hidden users cannot create group chats")
-            return
-        if is_banned(self.username):
-            self.send_error_msg("You are banned from NA Chat")
-            return
-        if get_mute_info(self.username):
-            self.send_error_msg("You are muted in NA Chat")
-            return
-        if sum(1 for group in group_chats.values() if self.username in group["members"]) >= CONFIG["max_groups_per_user"]:
+        if sum(1 for group in group_chats.values() if self.username in group["members"] or self.username in group.get("pending", set())) >= CONFIG["max_groups_per_user"]:
             self.send_error_msg("Group chat limit reached")
             return
-
-        name = sanitize_text((data.get("name") or "").strip(), CONFIG["max_group_name_length"])
-        if not name:
-            self.send_error_msg("Group name cannot be empty")
+        name = _valid_group_name(self, data.get("name"))
+        if name is None:
+            return
+        icon = _group_icon(data.get("icon", "users"))
+        color = normalize_optional_chat_color(data.get("color", "78AAFF"))
+        if not icon or not color:
+            self.send_error_msg("Invalid group appearance", code="invalid_group_appearance")
             return
 
         raw_members = data.get("members")
@@ -1789,13 +2270,17 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             "id": group_id,
             "name": name,
             "owner": self.username,
+            "icon": icon,
+            "color": color,
             "members": members,
             "pending": set(),
             "created_at": time.time(),
             "messages": deque(maxlen=100),
         }
+        _group_init(group)
+        _group_audit(group,"group_create",self.username,group_id)
         group_chats[group_id] = group
-        for target in raw_members:
+        for target in raw_members[:CONFIG["max_group_members"]]:
             resolved = find_online_username(target)
             if resolved and resolved != self.username and resolved not in group["members"]:
                 if len(group["members"]) + len(group["pending"]) >= CONFIG["max_group_members"]:
@@ -1803,55 +2288,53 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
                 if sum(1 for item in group_chats.values() if resolved in item["members"] or resolved in item.get("pending", set())) >= CONFIG["max_groups_per_user"]:
                     continue
                 group["pending"].add(resolved)
-        snapshot = group_snapshot(group)
+        snapshot = group_snapshot(group, False)
         for target in group["pending"]:
             send_to_user(target, {"type": "group_invite", "group": snapshot})
         push_group_update(group)
         schedule_state_save()
 
-    def handle_group_invite(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
-            return
-        group = group_chats.get(str(data.get("groupId") or ""))
-        if not group:
-            self.send_error_msg("Group chat not found")
-            return
-        if group["owner"] != self.username:
-            self.send_error_msg("Only the group owner can invite users")
-            return
-        pending = group.setdefault("pending", set())
-        if len(group["members"]) + len(pending) >= CONFIG["max_group_members"]:
+    def handle_group_invite(self,data):
+        group,_=_group_actor(self,data,"invite_members",write=True,rate=True)
+        if not group:return
+        pending=group.setdefault("pending",set())
+        if len(group["members"])+len(pending)>=CONFIG["max_group_members"]:
             self.send_error_msg("Group member limit reached")
             return
-        target = find_online_username(data.get("target"))
+        target=find_online_username(data.get("target"))
         if not target:
             self.send_error_msg("User is not online")
             return
-        if target in group["members"] or target in pending:
+        if target in group["members"] or target in pending:return
+        if target.casefold() in {name.casefold() for name in group["bans"]}:
+            self.send_error_msg("That user is banned from this group",code="group_banned")
             return
-        if sum(1 for item in group_chats.values() if target in item["members"] or target in item.get("pending", set())) >= CONFIG["max_groups_per_user"]:
+        if sum(1 for item in group_chats.values() if target in item["members"] or target in item.get("pending",set()))>=CONFIG["max_groups_per_user"]:
             self.send_error_msg("Target group chat limit reached")
             return
         pending.add(target)
-        snapshot = group_snapshot(group)
-        send_to_user(target, {"type": "group_invite", "group": snapshot})
+        send_to_user(target,{"type":"group_invite","group":group_snapshot(group,False)})
+        _group_audit(group,"member_invite",self.username,target)
         push_group_update(group)
         schedule_state_save()
 
     def handle_group_accept(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
+        if not _can_chat_write(self) or not _rate_allow(self, "group_manage", 8, 15.0):
             return
         group_id = str(data.get("groupId") or "")
         group = group_chats.get(group_id)
         if not group:
             self.send_error_msg("Group chat not found")
             return
+        _group_init(group)
         pending = group.setdefault("pending", set())
+        if self.username.casefold() in {name.casefold() for name in group["bans"]}:
+            pending.discard(self.username)
+            self.send_error_msg("You are banned from this group",code="group_banned")
+            return
         if self.username not in pending:
             if self.username in group["members"]:
-                self.send({"type": "group_updated", "group": group_snapshot(group)})
+                self.send({"type": "group_updated", "group": group_snapshot(group,viewer=self.username)})
             else:
                 self.send_error_msg("Group invitation not found")
             return
@@ -1863,6 +2346,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             return
         pending.discard(self.username)
         group["members"].add(self.username)
+        _group_audit(group,"member_join",self.username,self.username)
         push_group_update(group)
         schedule_state_save()
 
@@ -1894,110 +2378,354 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             group_chats.pop(group_id, None)
             recipients = set(group["members"]) | set(group.get("pending", set()))
             for member in recipients:
-                if member != self.username:
-                    send_to_user(member, {"type": "group_removed", "groupId": group_id})
+                send_to_user(member, {"type": "group_removed", "groupId": group_id})
             schedule_state_save()
             return
-        group["members"].discard(self.username)
+        _group_init(group)
+        _group_remove(group,self.username)
+        _group_audit(group,"member_leave",self.username,self.username)
         push_group_update(group)
-        self.send({"type": "group_removed", "groupId": group_id})
         schedule_state_save()
 
-    def handle_group_message(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
-            return
-        if user_data.get(self.username, {}).get("hidden"):
-            self.send_error_msg("Hidden users cannot send messages")
-            return
-        if is_banned(self.username):
-            self.send_error_msg("You are banned from NA Chat")
-            return
-        mute_info = get_mute_info(self.username)
-        if mute_info:
-            self.send_error_msg("You are muted in NA Chat")
-            return
-        group = group_chats.get(str(data.get("groupId") or ""))
-        if not group or self.username not in group["members"]:
-            self.send_error_msg("Group chat not found")
-            return
-        message = sanitize_text((data.get("message") or "").strip(), CONFIG["max_message_length"])
-        if not message:
-            self.send_error_msg("Message cannot be empty")
-            return
-        if not _q9(self, message):
-            return
-        info = user_data.get(self.username, {})
-        presented_username, presented_display_name, presented_user_id = get_presented_identity(self.username, info)
-        presentation = get_admin_presentation(info)
-        payload = {
-            "type": "group_message",
-            "groupId": group["id"],
-            "groupName": group["name"],
-            "from": presented_username,
-            "displayName": presented_display_name,
-            "userId": presented_user_id,
-            "authorUsername": self.username,
-            "authorUserId": info.get("user_id"),
-            "admin": bool(info.get("admin", False)),
-            "disguised": presentation["disguised"],
-            "showAdminTag": presentation["show_tag"],
-            "rainbowMessages": presentation["rainbow"],
-            "chatColor": normalize_chat_color(info.get("chat_color")),
-            "chatColor2": normalize_optional_chat_color(info.get("chat_color2")),
-            "message": message,
-        }
-        payload["timestamp"] = time.time()
-        group["messages"].append({
-            "from": presented_username,
-            "displayName": presented_display_name,
-            "userId": presented_user_id,
-            "authorUsername": self.username,
-            "authorUserId": info.get("user_id"),
-            "admin": bool(info.get("admin", False)),
-            "disguised": presentation["disguised"],
-            "showAdminTag": presentation["show_tag"],
-            "rainbowMessages": presentation["rainbow"],
-            "chatColor": normalize_chat_color(info.get("chat_color")),
-            "chatColor2": normalize_optional_chat_color(info.get("chat_color2")),
-            "message": message,
-            "timestamp": payload["timestamp"],
-        })
-        for member in group["members"]:
-            send_to_user(member, payload)
-        schedule_state_save()
+    def handle_group_update(self,data):
+        group,_=_group_actor(self,data,"manage_group",write=True,rate=True)
+        if not group:return
+        updates={}
+        if "name" in data:
+            value=_valid_group_name(self,data["name"])
+            if value is None:return
+            updates["name"]=value
+        if "description" in data:
+            value=data["description"]
+            if value=="":
+                updates["description"]=""
+            else:
+                value=_validated_message(self,value,180)
+                if value is None:return
+                updates["description"]=value
+        if "icon" in data:
+            icon=_group_icon(data["icon"])
+            if not icon:
+                self.send_error_msg("Invalid group icon",code="invalid_group_appearance");return
+            updates["icon"]=icon
+        for key in ("color","bannerColor"):
+            if key in data:
+                color=normalize_optional_chat_color(data[key])
+                if not color:
+                    self.send_error_msg("Invalid group color",code="invalid_group_appearance");return
+                updates[key]=color
+        if "banner" in data:
+            if not isinstance(data["banner"],str) or data["banner"] not in GROUP_BANNERS:
+                self.send_error_msg("Invalid group banner",code="invalid_group_appearance");return
+            updates["banner"]=data["banner"]
+        if updates:
+            group.update(updates)
+            _group_audit(group,"group_update",self.username,group["id"])
+            push_group_update(group)
+            schedule_state_save()
 
-    def handle_remote_cmd(self, data):
-        if not self.username:
-            self.send_error_msg("Not registered")
+    def handle_group_role_create(self,data):
+        group,_=_group_actor(self,data,"manage_roles",write=True,rate=True)
+        if not group:return
+        if len(group["roles"])>=GROUP_MAX_ROLES:
+            self.send_error_msg("Role limit reached",code="group_role_limit");return
+        name=_valid_group_name(self,data.get("name"))
+        if name is None:return
+        color=normalize_optional_chat_color(data.get("color","78AAFF"))
+        if not color:
+            self.send_error_msg("Invalid role color",code="group_role_invalid");return
+        if any(role["name"].casefold()==name.casefold() for role in group["roles"].values()):
+            self.send_error_msg("Role name already exists",code="group_role_invalid");return
+        presets={"member":{"view_channels":True,"send_messages":True},"moderator":{"view_channels":True,"send_messages":True,"invite_members":True,"moderate_messages":True,"timeout_members":True,"kick_members":True,"view_audit":True}}
+        preset=data.get("preset")
+        if preset is not None and (not isinstance(preset,str) or preset not in presets):
+            self.send_error_msg("Unknown role preset",code="group_role_invalid");return
+        wanted=data.get("permissions",presets.get(preset,{}))
+        permissions=_group_valid_permissions(self,wanted)
+        if permissions is None:return
+        rank=_group_rank(group,self.username)
+        next_pos=min(max(role["position"] for role in group["roles"].values())+1,rank-1,1000)
+        position=_group_valid_position(data.get("position",next_pos))
+        if not position or position>=rank or not _group_grant_allowed(group,self.username,permissions):
+            self.send_error_msg("Cannot create a role equal to or above your own or grant permissions you lack",code="group_role_hierarchy");return
+        rid=uuid.uuid4().hex[:12]
+        group["roles"][rid]={"id":rid,"name":name,"color":color,"position":position,"permissions":permissions,"fixed":False}
+        _group_audit(group,"role_create",self.username,rid)
+        push_group_update(group);schedule_state_save()
+
+    def handle_group_role_update(self,data):
+        group,_=_group_actor(self,data,"manage_roles",write=True,rate=True)
+        if not group:return
+        rid=sanitize_text(data.get("roleId") or "",64)
+        role=group["roles"].get(rid)
+        if not role or not _group_role_control(group,self.username,role):
+            self.send_error_msg("Role cannot be managed by you",code="group_role_hierarchy");return
+        updates={}
+        if "name" in data:
+            name=_valid_group_name(self,data["name"])
+            if name is None:return
+            if rid=="everyone" and name!=role["name"] or any(other["id"]!=rid and other["name"].casefold()==name.casefold() for other in group["roles"].values()):
+                self.send_error_msg("Role name cannot be changed",code="group_role_invalid");return
+            updates["name"]=name
+        if "color" in data:
+            color=normalize_optional_chat_color(data["color"])
+            if not color or rid=="everyone" and color!=role["color"]:
+                self.send_error_msg("Invalid role color",code="group_role_invalid");return
+            updates["color"]=color
+        if "position" in data:
+            position=0 if rid=="everyone" and not isinstance(data["position"],bool) and data["position"]==0 else _group_valid_position(data["position"])
+            if position is None or rid=="everyone" and position!=0 or position>=_group_rank(group,self.username):
+                self.send_error_msg("Role position is not allowed",code="group_role_hierarchy");return
+            updates["position"]=position
+        if "permissions" in data:
+            permissions=_group_valid_permissions(self,data["permissions"])
+            if permissions is None:return
+            if not _group_grant_allowed(group,self.username,permissions):
+                self.send_error_msg("Cannot grant permissions you lack",code="group_role_hierarchy");return
+            updates["permissions"]=permissions
+        if updates:
+            role.update(updates)
+            _group_audit(group,"role_update",self.username,rid)
+            push_group_update(group);schedule_state_save()
+
+    def handle_group_role_delete(self,data):
+        group,_=_group_actor(self,data,"manage_roles",write=True,rate=True)
+        if not group:return
+        rid=sanitize_text(data.get("roleId") or "",64)
+        role=group["roles"].get(rid)
+        if not role or rid=="everyone" or not _group_role_control(group,self.username,role):
+            self.send_error_msg("Role cannot be deleted by you",code="group_role_hierarchy");return
+        group["roles"].pop(rid)
+        for name,ids in group["member_roles"].items():
+            group["member_roles"][name]=[item for item in ids if item!=rid]
+        for channel in group["channels"].values():
+            channel["roleIds"]=[item for item in channel["roleIds"] if item!=rid]
+        _group_audit(group,"role_delete",self.username,rid)
+        push_group_update(group);schedule_state_save()
+
+    def handle_group_member_roles(self,data):
+        group,_=_group_actor(self,data,"manage_roles",write=True,rate=True)
+        if not group:return
+        target=_group_find_member(group,data.get("target"))
+        raw=data.get("roleIds")
+        if not target or not _group_target_control(group,self.username,target) or not isinstance(raw,list) or len(raw)>GROUP_MAX_ROLES:
+            self.send_error_msg("Member roles cannot be changed",code="group_role_hierarchy");return
+        ids=[]
+        for rid in raw:
+            if rid=="everyone":continue
+            if not isinstance(rid,str) or rid not in group["roles"] or not _group_role_control(group,self.username,group["roles"][rid]):
+                self.send_error_msg("Role assignment is not allowed",code="group_role_hierarchy");return
+            if rid not in ids:ids.append(rid)
+        for rid in group["member_roles"].get(target,[]):
+            if rid in group["roles"] and not _group_role_control(group,self.username,group["roles"][rid]):
+                self.send_error_msg("Cannot remove a role above your authority",code="group_role_hierarchy");return
+        group["member_roles"][target]=ids
+        _group_audit(group,"member_roles",self.username,target)
+        push_group_update(group);schedule_state_save()
+
+    def _group_channel_updates(self,group,data,channel=None):
+        updates={}
+        if channel is None or "name" in data:
+            name=_valid_group_name(self,data.get("name"))
+            if name is None:return None
+            if name.casefold()=="general" or any(c["name"].casefold()==name.casefold() and (not channel or c["id"]!=channel["id"]) for c in group["channels"].values()):
+                self.send_error_msg("Room name already exists",code="group_channel_invalid");return None
+            updates["name"]=name
+        if channel is None or "category" in data:
+            category=data.get("category","")
+            if category!="":
+                category=_validated_message(self,category,32)
+                if category is None:return None
+            if any(unicodedata.category(ch) in ("Cc","Cf") for ch in category):
+                self.send_error_msg("Invalid room category",code="group_channel_invalid");return None
+            updates["category"]=category
+        if channel is None or "private" in data:
+            private=data.get("private",False)
+            if not isinstance(private,bool):
+                self.send_error_msg("Invalid room visibility",code="group_channel_invalid");return None
+            updates["private"]=private
+        for field in ("roleIds","memberNames"):
+            if channel is not None and field not in data:continue
+            raw=data.get(field,[])
+            if not isinstance(raw,list) or len(raw)>CONFIG["max_group_members"]:
+                self.send_error_msg("Invalid room access list",code="group_channel_invalid");return None
+            valid=[]
+            for key in raw:
+                if not isinstance(key,str):
+                    self.send_error_msg("Invalid room access list",code="group_channel_invalid");return None
+                if field=="roleIds":
+                    value=key if key!="everyone" and key in group["roles"] else None
+                else:
+                    value=_group_find_member(group,key)
+                if not value:
+                    self.send_error_msg("Unknown role or member in room access list",code="group_channel_invalid");return None
+                if value not in valid:valid.append(value)
+            updates[field]=valid
+        return updates
+
+    def handle_group_channel_create(self,data):
+        group,_=_group_actor(self,data,"manage_channels",write=True,rate=True)
+        if not group:return
+        if len(group["channels"])>=GROUP_MAX_CHANNELS:
+            self.send_error_msg("Room limit reached",code="group_channel_limit");return
+        updates=self._group_channel_updates(group,data)
+        if updates is None:return
+        cid=uuid.uuid4().hex[:12]
+        if updates["private"] and self.username!=group["owner"] and self.username not in updates["memberNames"]:
+            updates["memberNames"].append(self.username)
+        group["channels"][cid]=dict(updates,id=cid,messages=deque(maxlen=100))
+        _group_audit(group,"channel_create",self.username,cid,cid)
+        push_group_update(group);schedule_state_save()
+
+    def handle_group_channel_update(self,data):
+        group,_=_group_actor(self,data,"manage_channels",write=True,rate=True)
+        if not group:return
+        cid=sanitize_text(data.get("channelId") or "",64)
+        channel=group["channels"].get(cid)
+        if not channel or not _group_can_view(group,self.username,cid):
+            self.send_error_msg("Room not available",code="group_channel_denied");return
+        updates=self._group_channel_updates(group,data,channel)
+        if updates is None:return
+        if updates:
+            channel.update(updates)
+            _group_audit(group,"channel_update",self.username,cid,cid)
+            push_group_update(group);schedule_state_save()
+
+    def handle_group_channel_delete(self,data):
+        group,_=_group_actor(self,data,"manage_channels",write=True,rate=True)
+        if not group:return
+        cid=sanitize_text(data.get("channelId") or "",64)
+        if cid not in group["channels"] or not _group_can_view(group,self.username,cid):
+            self.send_error_msg("Room not available",code="group_channel_denied");return
+        group["channels"].pop(cid)
+        _group_audit(group,"channel_delete",self.username,cid,cid)
+        push_group_update(group);schedule_state_save()
+
+    def handle_group_automod(self,data):
+        group,_=_group_actor(self,data,"manage_automod",write=True,rate=True)
+        if not group:return
+        settings=dict(group["automod"])
+        if "words" in data:
+            words=data["words"]
+            if not isinstance(words,list) or len(words)>GROUP_MAX_AUTOMOD_WORDS:
+                self.send_error_msg("Too many AutoMod words",code="group_automod_invalid");return
+            cleaned=[]
+            normalized=set()
+            for word in words:
+                if not isinstance(word,str) or not 1<=len(word.strip())<=32 or not _q7(word):
+                    self.send_error_msg("Invalid AutoMod word",code="group_automod_invalid");return
+                term=_q7(word)
+                if term not in normalized:
+                    normalized.add(term);cleaned.append(sanitize_text(word,32).strip())
+            settings["words"]=cleaned
+        if "spamEnabled" in data:
+            if not isinstance(data["spamEnabled"],bool):
+                self.send_error_msg("Invalid spam setting",code="group_automod_invalid");return
+            settings["spamEnabled"]=data["spamEnabled"]
+        if "spamLimit" in data:
+            limit=data["spamLimit"]
+            if not isinstance(limit,int) or isinstance(limit,bool) or not 3<=limit<=20:
+                self.send_error_msg("Spam limit must be 3 to 20 messages per 5 seconds",code="group_automod_invalid");return
+            settings["spamLimit"]=limit
+        group["automod"]=settings
+        _group_audit(group,"automod_update",self.username,group["id"])
+        push_group_update(group);schedule_state_save()
+
+    def handle_group_invite_revoke(self,data):
+        group,_=_group_actor(self,data,"invite_members",write=True,rate=True)
+        if not group:return
+        target_raw=data.get("target")
+        target=next((name for name in group.get("pending",set()) if isinstance(target_raw,str) and name.casefold()==target_raw.strip().casefold()),None)
+        if not target:
+            self.send_error_msg("Invitation not found",code="group_invite_missing");return
+        group["pending"].discard(target)
+        send_to_user(target,{"type":"group_removed","groupId":group["id"]})
+        _group_audit(group,"invite_revoke",self.username,target)
+        push_group_update(group);schedule_state_save()
+
+    def handle_group_remove_member(self,data):
+        return self.handle_group_moderate(dict(data,action="kick"))
+
+    def handle_group_moderate(self,data):
+        action=sanitize_text(data.get("action") or "",32).casefold()
+        perms={"timeout":"timeout_members","untimeout":"timeout_members","kick":"kick_members","ban":"ban_members","unban":"ban_members"}
+        if action not in perms:
+            self.send_error_msg("Unknown group moderation action",code="group_moderation_invalid");return
+        group,_=_group_actor(self,data,perms[action],write=True,rate=True)
+        if not group:return
+        target_raw=data.get("target")
+        if action=="unban":
+            target=next((name for name in group["bans"] if isinstance(target_raw,str) and name.casefold()==target_raw.strip().casefold()),None)
+            if not target:
+                self.send_error_msg("Group ban not found",code="group_member_invalid");return
+            row=group["bans"][target]
+            if self.username!=group["owner"] and row.get("by")!=self.username and not _group_target_control(group,self.username,row.get("by")):
+                self.send_error_msg("Cannot reverse that moderation action",code="group_role_hierarchy");return
+            group["bans"].pop(target,None)
+        else:
+            target=_group_find_member(group,target_raw,pending=action in ("kick","ban"))
+            if not target or not _group_target_control(group,self.username,target):
+                self.send_error_msg("Member cannot be moderated by you",code="group_role_hierarchy");return
+            reason=data.get("reason") or ""
+            if not isinstance(reason,str) or len(reason)>200:
+                self.send_error_msg("Invalid moderation reason",code="group_moderation_invalid");return
+            if reason and not _q9(self,reason):
+                return
+            reason=sanitize_text(reason,200).strip()
+            if action=="timeout":
+                prior=_group_timeout(group,target)
+                if prior and self.username!=group["owner"] and prior.get("by")!=self.username and not _group_target_control(group,self.username,prior.get("by")):
+                    self.send_error_msg("Cannot replace that moderation action",code="group_role_hierarchy");return
+                duration=_parse_mute_duration(data.get("duration"),data.get("durationUnit"))
+                if duration is None:
+                    self.send_error_msg("Timeout must be between 1 second and 30 days",code="invalid_duration");return
+                group["timeouts"][target]={"username":target,"until":time.time()+duration,"reason":reason,"by":self.username}
+            elif action=="untimeout":
+                row=group["timeouts"].get(target)
+                if not row:
+                    self.send_error_msg("Group timeout not found",code="group_member_invalid");return
+                if self.username!=group["owner"] and row.get("by")!=self.username and not _group_target_control(group,self.username,row.get("by")):
+                    self.send_error_msg("Cannot reverse that moderation action",code="group_role_hierarchy");return
+                group["timeouts"].pop(target,None)
+            else:
+                if action=="ban":
+                    if len(group["bans"])>=200:
+                        self.send_error_msg("Group ban list limit reached",code="group_member_invalid");return
+                    group["bans"][target]={"username":target,"reason":reason,"at":time.time(),"by":self.username}
+                _group_remove(group,target)
+        _group_audit(group,"member_"+action,self.username,target)
+        push_group_update(group);schedule_state_save()
+
+    def handle_group_message(self,data):
+        if not _rate_allow(self,"message",12,10.0):
             return
-        info = user_data.get(self.username, {})
-        if not info.get("admin"):
-            self.send_error_msg("Not authorized")
-            return
-        args = data.get("args")
-        if not isinstance(args, list) or not args:
-            self.send_error_msg("Invalid args")
-            return
-        target = data.get("target")
-        payload = {"type": "remote_cmd", "fromUserId": info.get("user_id"), "fromUsername": self.username, "args": args, "target": target}
-        if target is None or target == "" or target == "all":
-            broadcast(payload)
-            return
-        try:
-            target_id = int(target)
-        except (TypeError, ValueError):
-            self.send_error_msg("Invalid target")
-            return
-        payload["timestamp"] = time.time()
-        msg = json.dumps(payload, ensure_ascii=False) + "\n"
-        for name, ws in list(connections.items()):
-            uinfo = user_data.get(name, {})
-            if uinfo.get("user_id") == target_id:
-                try:
-                    ws.write_message(msg)
-                except Exception:
-                    pass
+        group,info=_group_actor(self,data,write=True)
+        if not group:return
+        channel_id=sanitize_text(data.get("channelId") or "general",64)
+        if not _group_can_send(group,self.username,channel_id) or channel_id!="general" and not _group_features_v5(self.username):
+            self.send_error_msg("Room not available or you cannot send messages",code="group_channel_denied");return
+        channel=_group_channel(group,channel_id)
+        message=_validated_message(self,data.get("message"))
+        if message is None or not _group_automod_allow(self,group,message,channel_id):return
+        reply_id=sanitize_text(data.get("replyTo") or "",64).strip()
+        reply=None
+        if reply_id:
+            reply=_group_reply_snapshot(_group_record(group,reply_id,channel_id))
+            if not reply:
+                self.send_error_msg("Reply target is no longer available",code="reply_target_missing");return
+        presented_username,presented_display_name,presented_user_id=get_presented_identity(self.username,info)
+        presentation=get_admin_presentation(info)
+        record={"messageId":uuid.uuid4().hex[:20],"from":presented_username,"displayName":presented_display_name,
+            "userId":presented_user_id,"authorUsername":self.username,"authorUserId":info.get("user_id"),
+            "admin":bool(info.get("admin",False)),"disguised":presentation["disguised"],"showAdminTag":presentation["show_tag"],
+            "rainbowMessages":presentation["rainbow"],"chatColor":normalize_chat_color(info.get("chat_color")),
+            "chatColor2":normalize_optional_chat_color(info.get("chat_color2")),"message":message,"timestamp":time.time(),
+            "reply":reply,"edited":False,"editedAt":None}
+        channel["messages"].append(record)
+        payload=dict(record,type="group_message" if channel_id=="general" else "group_channel_message",
+            groupId=group["id"],groupName=group["name"],channelId=channel_id)
+        _group_emit(group,payload,channel_id)
+        schedule_state_save()
 
     def _send_targeted_by_user_id(self, payload, target):
         if target is None or target == "" or target == "all":
@@ -2010,7 +2738,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             return False
         payload = dict(payload)
         payload["timestamp"] = time.time()
-        msg = json.dumps(payload, ensure_ascii=False) + "\n"
+        msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         sent_any = False
         for name, ws in list(connections.items()):
             uinfo = user_data.get(name, {})
@@ -2239,14 +2967,14 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             self.send({"type": "system", "message": f"{target} was unbanned from NA Chat"})
 
         elif action == "mute":
-            try:
-                duration = float(duration or 300)
-            except Exception:
-                duration = 300.0
-            if duration <= 0:
-                duration = 300.0
-            raw_reason = (data.get("reason") or "").strip()
-            reason = sanitize_text(raw_reason, 200)
+            duration = _parse_mute_duration(data.get("duration"), data.get("durationUnit"))
+            if duration is None:
+                self.send_error_msg("Mute duration must be from 1 second to 30 days", code="invalid_duration")
+                return
+            raw_reason = data.get("reason") or ""
+            reason = sanitize_text(raw_reason, 200).strip()
+            if reason and not _q9(self, reason):
+                return
             mute_user(resolved_target, duration, reason=reason)
             state_changed = True
             reason_suffix = f" - {reason}" if reason else ""
@@ -2327,8 +3055,18 @@ async def dispatch_message(client, data):
 
     t = data.get("type")
     if t == "register":
+        if _current_chat_session(client):
+            client.send_error_msg("Already registered", code="already_registered")
+            return
         await client.handle_register(data)
-    elif t == "chat":
+        return
+    if not _current_chat_session(client):
+        client.send_error_msg("Not registered")
+        return
+    if t in ("group_role_create","group_role_update","group_role_delete","group_member_roles","group_channel_create","group_channel_update","group_channel_delete","group_automod","group_moderate","group_invite_revoke") and not _group_features_v5(client.username):
+        client.send_error_msg("Update NA Chat to manage servers and rooms",code="group_client_outdated")
+        return
+    if t == "chat":
         client.handle_chat(data)
     elif t == "edit_message":
         client.handle_edit_message(data)
@@ -2340,14 +3078,25 @@ async def dispatch_message(client, data):
         client.handle_get_users()
     elif t == "get_users_admin":
         client.handle_get_users_admin()
+    elif t == "set_executor_presence":
+        info=_current_chat_session(client)
+        enabled=data.get("enabled")
+        if enabled is False:
+            info["executor"]=""
+        elif enabled is True and isinstance(data.get("label"),str) and data["label"] in ("Lynx","Potassium","Volt","Madium","Real","Arceus X","Delta","Solara","Xeno","Other"):
+            if not _rate_allow(client,"label",6,10.0):
+                return
+            info["executor"]=data["label"]
+        else:
+            client.send_error_msg("Choose an executor label or turn sharing off",code="invalid_presence")
+            return
+        schedule_presence()
     elif t == "set_hidden":
         client.handle_set_hidden(data)
     elif t == "set_activity_hidden":
         client.handle_set_activity_hidden(data)
     elif t == "set_chat_color":
         client.handle_set_chat_color(data)
-    elif t == "remote_cmd":
-        client.handle_remote_cmd(data)
     elif t == "typing":
         client.handle_typing(data)
     elif t == "private_chat":
@@ -2366,6 +3115,30 @@ async def dispatch_message(client, data):
         client.handle_group_leave(data)
     elif t == "group_message":
         client.handle_group_message(data)
+    elif t == "group_update":
+        client.handle_group_update(data)
+    elif t == "group_remove_member":
+        client.handle_group_remove_member(data)
+    elif t == "group_invite_revoke":
+        client.handle_group_invite_revoke(data)
+    elif t == "group_role_create":
+        client.handle_group_role_create(data)
+    elif t == "group_role_update":
+        client.handle_group_role_update(data)
+    elif t == "group_role_delete":
+        client.handle_group_role_delete(data)
+    elif t == "group_member_roles":
+        client.handle_group_member_roles(data)
+    elif t == "group_channel_create":
+        client.handle_group_channel_create(data)
+    elif t == "group_channel_update":
+        client.handle_group_channel_update(data)
+    elif t == "group_channel_delete":
+        client.handle_group_channel_delete(data)
+    elif t == "group_automod":
+        client.handle_group_automod(data)
+    elif t == "group_moderate":
+        client.handle_group_moderate(data)
     elif t == "announcement":
         client.handle_announcement(data)
     elif t == "notify":
@@ -2477,7 +3250,7 @@ class AxxumPollHandler(tornado.web.RequestHandler):
 
         self.set_header("Content-Type", "application/json")
         self.set_header("Cache-Control", "no-store")
-        self.write(json.dumps(messages, ensure_ascii=False))
+        self.write(json.dumps(messages, ensure_ascii=False, separators=(",", ":")))
 
 
 class AxxumSendHandler(tornado.web.RequestHandler):
@@ -2527,6 +3300,7 @@ class StatsHandler(tornado.web.RequestHandler):
             "httpClients": sum(1 for client in http_clients.values() if not client.closed),
             "queuedHttpMessages": queued_http_messages,
             "presencePending": PRESENCE_UPDATE_HANDLE is not None,
+            "presenceDelay": roaming.presence_delay(),
         })
 
 
@@ -2543,7 +3317,7 @@ def make_app():
         (r"/axxum/disconnect$", AxxumDisconnectHandler),
         (r"/stats$", StatsHandler),
         (r"/healthz$", HealthHandler),
-    ])
+    ], compress_response=True)
 
 def cleanup_inactive_users():
     timeout = CONFIG["heartbeat_timeout"]
@@ -2576,12 +3350,31 @@ def cleanup_inactive_users():
     if to_remove:
         schedule_presence()
 
-if __name__ == "__main__":
+def install_shutdown_handler(server, loop):
+    def stop():
+        server.stop()
+        loop.stop()
+
+    def schedule_stop(_signum, _frame):
+        loop.add_callback_from_signal(stop)
+
+    signal.signal(signal.SIGTERM, schedule_stop)
+    signal.signal(signal.SIGINT, schedule_stop)
+
+def run_server(port, address="0.0.0.0"):
     app = make_app()
-    port = int(os.environ.get("PORT", "8000"))
-    app.listen(port, address="0.0.0.0")
+    server = app.listen(port, address=address)
+    loop = tornado.ioloop.IOLoop.current()
+    install_shutdown_handler(server, loop)
     tornado.ioloop.PeriodicCallback(cleanup_inactive_users, 10000).start()
     print("=" * 50)
     print(f"Server started on port {port} ..")
     print("=" * 50)
-    tornado.ioloop.IOLoop.current().start()
+    try:
+        loop.start()
+    finally:
+        _save_state_now()
+
+
+if __name__ == "__main__":
+    run_server(int(os.environ.get("PORT", "8000")))

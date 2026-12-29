@@ -5,6 +5,7 @@ import asyncio
 import signal
 import urllib.parse
 import uuid
+import secrets
 import hashlib
 import unicodedata
 import math
@@ -63,6 +64,8 @@ ADMIN_IDS = {
     126394602,
 }
 
+chat_accounts = {}
+REACTIONS = frozenset(('like','heart','laugh','wow','sad','fire','check'))
 connections = {}
 user_data = {}
 http_clients = {}
@@ -583,6 +586,214 @@ def refresh_user_presentation(username):
     for group in changed_groups:
         push_group_update(group)
 
+def _reported_executor_label(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 40:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._+\-]{0,39}", value):
+        return None
+    value = " ".join(value.split())
+    if not value or _q8(value):
+        return None
+    return value
+
+def _visible_executor_label(info):
+    if info.get("hidden") or info.get("executor_reported") is not True:
+        return ""
+    return _reported_executor_label(info.get("executor")) or ""
+
+def _account_id(username):
+    return str(user_data.get(username,{}).get("user_id") or "")
+
+def _account(username):
+    uid=_account_id(username)
+    if not uid or not uid.isdigit():return None
+    if uid not in chat_accounts and len(chat_accounts)>=20000:return None
+    return chat_accounts.setdefault(uid,{"blocked":{},"favorites":{},"status":"","bio":""})
+
+def _mutually_blocked(a,b):
+    aid,bid=_account_id(a),_account_id(b)
+    return bool(aid and bid and (bid in chat_accounts.get(aid,{}).get("blocked",{}) or aid in chat_accounts.get(bid,{}).get("blocked",{})))
+
+def _canonical_online(target):
+    value=str(target or "").strip().casefold()
+    return next((name for name,info in user_data.items() if connections.get(name) is info.get("connection") and not info.get("hidden") and not info.get("appearance_username") and (name.casefold()==value or str(info.get("user_id"))==value)),None)
+
+def _known_visible_target(requester,target):
+    value=str(target or "").strip().casefold()
+    online=_canonical_online(target)
+    if online:
+        return _account_id(online),online
+    peers=chat_accounts.get(_account_id(requester),{}).get("dm_peers",{})
+    for uid,name in peers.items():
+        if value in (uid,name.casefold()):
+            return uid,name
+    def resolve(records):
+        for record in reversed(records):
+            if record.get("deleted") or record.get("disguised"):continue
+            username=record.get("from",record.get("username"))
+            uid=record.get("userId",record.get("user_id"))
+            author=record.get("authorUsername",record.get("author_username",username))
+            aid=record.get("authorUserId",record.get("author_user_id",uid))
+            if isinstance(username,str) and username==author and uid==aid and isinstance(uid,int) and uid>0 and value in (username.casefold(),str(uid)):
+                return str(uid),username
+        return None
+    if not user_data.get(requester,{}).get("hidden"):
+        match=resolve([chat_messages[mid] for mid in chat_message_order if mid in chat_messages])
+        if match:return match
+    for group in group_chats.values():
+        if requester not in group["members"]:continue
+        for cid in ["general"]+list(group["channels"]):
+            if _group_can_view(group,requester,cid) and (cid=="general" or _group_features_v5(requester)):
+                match=resolve(list(_group_channel(group,cid)["messages"]))
+                if match:return match
+    return None
+
+def _remember_dm_peer(requester,other):
+    acct=_account(requester);uid=_account_id(other)
+    if not acct or not uid.isdigit():return
+    peers=acct.setdefault("dm_peers",{})
+    if peers.get(uid)==other:return
+    if len(peers)>=100 and uid not in peers:peers.pop(next(iter(peers)))
+    peers[uid]=other
+    schedule_state_save()
+
+def _profile(username):
+    info=user_data[username]; saved=chat_accounts.get(_account_id(username),{})
+    return {"username":username,"userId":info.get("user_id"),"displayName":info.get("display_name") or username,
+        "status":saved.get("status",""),"bio":saved.get("bio","")}
+
+def _profile_text(value,limit):
+    if not isinstance(value,str) or len(value)>limit or any(unicodedata.category(c) in ("Cc","Cf","Cs") for c in value) or re.search(r"[a-z][a-z0-9+.-]*://|https?\s*:|www\.|\b[a-z0-9-]+\.(?:com|net|org|io|gg|ru|dev|app|info|me|co)\b|[<>]",value,re.I) or _q8(value):return None
+    return value.strip()
+
+def _message_extra(record,viewer=None):
+    raw=record.get("_reaction_users",{});uid=_account_id(viewer)
+    return {"reactions":{key:{"count":len(ids),"own":uid in ids} for key,ids in raw.items() if key in REACTIONS and isinstance(ids,list) and ids},"pinned":record.get("pinned") is True}
+
+def _message_view(record,viewer=None):
+    return dict({k:v for k,v in record.items() if k!="_reaction_users"},**_message_extra(record,viewer))
+
+def _resolve_message_scope(client,data):
+    name=client.username;gid=str(data.get("groupId") or "");cid=str(data.get("channelId") or "general")
+    if not gid:
+        if cid!="general" or user_data[name].get("hidden"):return None
+        return None,"general",[chat_messages[i] for i in chat_message_order if i in chat_messages and not chat_messages[i].get("deleted")]
+    group=group_chats.get(gid)
+    if not group or not _group_can_view(group,name,cid) or cid!="general" and not _group_features_v5(name):return None
+    return group,cid,list(_group_channel(group,cid)["messages"])
+
+def _scope_recipients(group,cid):
+    if not group:return [name for name in connections if not user_data.get(name,{}).get("hidden")]
+    return [name for name in group["members"] if _group_can_view(group,name,cid) and (cid=="general" or _group_features_v5(name))]
+
+def _mention_notifications(sender,message,mid,group=None,cid="general"):
+    if user_data.get(sender,{}).get("appearance_username"):return
+    targets=set()
+    for token in re.findall(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_]{1,32})",message)[:12]:
+        name=_canonical_online(token)
+        if name and name!=sender and not _mutually_blocked(sender,name):targets.add(name)
+    for name in targets.intersection(_scope_recipients(group,cid)):
+        send_to_user(name,{"type":"mention","from":sender,"messageId":mid,"groupId":group["id"] if group else None,"channelId":cid if group else None})
+
+def _send_block_list(client):
+    acct=_account(client.username)
+    client.send({"type":"block_list","users":[{"userId":int(uid),"username":name} for uid,name in (acct or {}).get("blocked",{}).items()]})
+
+def _chat_extension(client,data):
+    kind=data.get("type");name=client.username;info=user_data[name]
+    if info.get("hidden") and kind not in ("set_user_blocked","get_block_list"):
+        client.send_error_msg("Feature unavailable while hidden",code="chat_feature_invalid");return
+    if kind=="get_block_list":
+        _send_block_list(client);return
+    if not _rate_allow(client,"chat_extension",20,10.0):return
+    def error(msg="Invalid request",code="chat_feature_invalid"):client.send_error_msg(msg,code=code)
+    if kind=="set_user_blocked":
+        acct=_account(name); target=data.get("target");blocked=data.get("blocked")
+        if acct is None or not isinstance(blocked,bool):return error()
+        known=_known_visible_target(name,target) if blocked else None
+        uid,other=known if known else (str(target or ""),None)
+        if blocked:
+            if not other or uid==_account_id(name) or not uid.isdigit() or len(acct["blocked"])>=200 and uid not in acct["blocked"]:return error()
+            acct["blocked"][uid]=other
+        else:
+            if not uid.isdigit():
+                uid=next((k for k,v in acct["blocked"].items() if v.casefold()==str(target).casefold()),"")
+            acct["blocked"].pop(uid,None)
+        schedule_state_save();_send_block_list(client);return
+    if kind=="profile_update":
+        acct=_account(name)
+        if acct is None:return error()
+        status=_profile_text(data.get("status",acct["status"]),80);bio=_profile_text(data.get("bio",acct["bio"]),240)
+        if status is None or bio is None:return error("Profile text not allowed","profile_blocked")
+        acct.update(status=status,bio=bio);schedule_state_save();client.send({"type":"profile_updated","profile":_profile(name)});return
+    if kind=="profile_get":
+        other=_canonical_online(data.get("target"))
+        if not other or _mutually_blocked(name,other):return error("Profile unavailable")
+        client.send({"type":"user_profile","profile":_profile(other)});return
+    if kind in ("message_reaction","message_pin","message_search"):
+        scope=_resolve_message_scope(client,data)
+        if scope is None:return error("Conversation unavailable")
+        group,cid,records=scope;gid=group["id"] if group else None
+        if kind=="message_search":
+            query=data.get("query")
+            if not isinstance(query,str) or not 1<=len(query.strip())<=100:return error()
+            matches=[r for r in reversed(records) if (r.get("pinned") is True if query.strip().casefold()=="is:pinned" else query.strip().casefold() in r.get("message","").casefold())][:30]
+            rows=[_message_view(r,name) if group else _chat_payload(r,"chat",name) for r in matches]
+            client.send({"type":"search_results","query":query,"groupId":gid,"channelId":cid if group else None,"messages":rows});return
+        mid=data.get("messageId")
+        rec=next((r for r in records if r.get("messageId",r.get("message_id"))==mid),None)
+        if not rec or not _can_chat_write(client) or group and not _group_can_send(group,name,cid):return error("Message unavailable")
+        if kind=="message_reaction":
+            key=data.get("reaction");uid=_account_id(name)
+            if not isinstance(key,str) or key not in REACTIONS or not uid:return error()
+            raw=rec.setdefault("_reaction_users",{});ids=raw.setdefault(key,[])
+            if uid in ids:ids.remove(uid)
+            elif len(ids)<100:ids.append(uid)
+            else:return error("Reaction limit reached")
+            event="reaction_updated"
+        else:
+            allowed=_group_permissions(group,name)["moderate_messages"] if group else info.get("admin")
+            if not allowed or not isinstance(data.get("pinned"),bool):return error("Missing pin permission")
+            if data["pinned"] and sum(r.get("pinned") is True for r in records)>=20 and not rec.get("pinned"):return error("Pin limit reached")
+            rec["pinned"]=data["pinned"];event="pin_updated"
+        for recipient in _scope_recipients(group,cid):
+            send_to_user(recipient,{"type":event,"messageId":mid,"groupId":gid,"channelId":cid if group else None,**_message_extra(rec,recipient)})
+        schedule_state_save();return
+    if kind=="channel_favorite":
+        acct=_account(name);gid=str(data.get("groupId") or "");cid=str(data.get("channelId") or "general");group=group_chats.get(gid)
+        if not acct or not group or not _group_can_view(group,name,cid) or cid!="general" and not _group_features_v5(name) or not isinstance(data.get("favorite"),bool):return error()
+        if gid not in acct["favorites"] and len(acct["favorites"])>=20:return error("Favorite group limit reached")
+        ids=acct["favorites"].setdefault(gid,[])
+        ids[:]=[saved for saved in ids if _group_channel(group,saved)]
+        if data["favorite"] and cid not in ids and len(ids)<25:ids.append(cid)
+        elif not data["favorite"] and cid in ids:ids.remove(cid)
+        schedule_state_save();client.send({"type":"group_updated","group":group_snapshot(group,viewer=name)});return
+    if kind in ("group_invite_code_create","group_invite_code_revoke"):
+        group,_=_group_actor(client,data,"invite_members",write=True,rate=True)
+        if not group:return
+        codes=group.setdefault("invite_codes",{}); now=time.time()
+        for code,row in list(codes.items()):
+            if row["expiresAt"]<=now or row["uses"]>=row["maxUses"]:codes.pop(code,None)
+        if kind=="group_invite_code_create":
+            duration=_parse_mute_duration(data.get("duration",3600));uses=data.get("maxUses",1)
+            if not duration or not isinstance(uses,int) or isinstance(uses,bool) or not 1<=uses<=50 or len(codes)>=20 or duration>7*86400:return error("Invalid invite limits")
+            code=secrets.token_urlsafe(16);codes[code]={"code":code,"expiresAt":now+duration,"maxUses":uses,"uses":0,"by":name}
+        else:
+            code=data.get("code")
+            if not isinstance(code,str) or code not in codes or name!=group["owner"] and codes[code]["by"]!=name:return error("Invite unavailable")
+            codes.pop(code)
+        schedule_state_save();push_group_update(group);return
+    if kind=="group_invite_code_redeem":
+        code=data.get("code")
+        if not isinstance(code,str) or len(code)>64 or not _can_chat_write(client):return error("Invite unavailable")
+        group=next((g for g in group_chats.values() if code in g.get("invite_codes",{})),None)
+        if not group:return error("Invite unavailable")
+        row=group["invite_codes"][code]
+        if row["expiresAt"]<=time.time() or row["uses"]>=row["maxUses"] or row["by"] not in group["members"] or not _group_permissions(group,row["by"])["invite_members"] or name in group["members"] or name.casefold() in {v.casefold() for v in group["bans"]} or len(group["members"])>=CONFIG["max_group_members"] or sum(name in g["members"] for g in group_chats.values())>=CONFIG["max_groups_per_user"]:return error("Invite unavailable")
+        if _mutually_blocked(name,row["by"]):return error("Invite unavailable")
+        group["members"].add(name);group["pending"].discard(name);row["uses"]+=1
+        push_group_update(group);schedule_state_save();return
+
 def get_user_list():
     result = []
     for u, d in user_data.items():
@@ -608,7 +819,8 @@ def get_user_list():
                 "subplaceName": "" if activity_hidden else sanitize_text(d.get("subplace_name") or "", CONFIG["max_game_name_length"]),
                 "placeId": None if activity_hidden else d.get("place_id"),
                 "jobId": None if activity_hidden else d.get("job_id"),
-                "executor": "" if d.get("hidden") else d.get("executor",""),
+                "executor": _visible_executor_label(d),
+                "executorReported": bool(_visible_executor_label(d)),
                 "executorVersion": "",
                 "device": sanitize_text(d.get("device") or "", CONFIG["max_device_name_length"]),
             }
@@ -642,7 +854,8 @@ def get_user_list_admin():
                 "subplaceName": sanitize_text(d.get("subplace_name") or "", CONFIG["max_game_name_length"]),
                 "placeId": d.get("place_id"),
                 "jobId": d.get("job_id"),
-                "executor": "" if d.get("hidden") else d.get("executor",""),
+                "executor": _visible_executor_label(d),
+                "executorReported": bool(_visible_executor_label(d)),
                 "executorVersion": "",
                 "device": sanitize_text(d.get("device") or "", CONFIG["max_device_name_length"]),
             }
@@ -918,7 +1131,7 @@ def _chat_reply_snapshot(record):
         "edited": bool(record.get("edited", False)),
     }
 
-def _chat_payload(record, event_type="chat"):
+def _chat_payload(record, event_type="chat", viewer=None):
     return {
         "type": event_type,
         "messageId": record.get("message_id"),
@@ -939,6 +1152,7 @@ def _chat_payload(record, event_type="chat"):
         "reply": record.get("reply"),
         "edited": bool(record.get("edited", False)),
         "editedAt": record.get("edited_at"),
+        **_message_extra(record,viewer),
     }
 
 def _chat_record_owned_by(record, info):
@@ -1066,7 +1280,7 @@ def _group_owned_by(record, info):
 def _group_emit(group, payload, channel_id="general"):
     for member in tuple(group["members"]):
         if _group_can_view(group,member,channel_id) and (channel_id=="general" or _group_features_v5(member)):
-            send_to_user(member,payload)
+            send_to_user(member,_message_view(payload,member))
 
 def _group_edit_payload(group, record, channel_id="general"):
     payload=dict(record)
@@ -1083,7 +1297,7 @@ def _group_audit(group, action, actor, target=None, channel_id=None):
 def _group_channel_snapshot(group, username, channel):
     return {"id":channel["id"],"name":channel["name"],"category":channel.get("category",""),"private":channel["private"],
         "roleIds":list(channel["roleIds"]),"memberNames":list(channel["memberNames"]),
-        "messages":list(channel["messages"]),"canSend":bool(_group_can_send(group,username,channel["id"])),
+        "messages":[_message_view(r,username) for r in channel["messages"]],"position":channel.get("position",0),"canSend":bool(_group_can_send(group,username,channel["id"])),
         "fixed":channel["id"]=="general"}
 
 def group_snapshot(group, include_history=True, viewer=None):
@@ -1096,10 +1310,10 @@ def group_snapshot(group, include_history=True, viewer=None):
         return dict(common,members=[],messages=[],channels=[])
     if not _group_features_v5(viewer):
         return dict(common,members=sorted(group["members"],key=str.lower),
-            messages=list(group["messages"]) if _group_can_view(group,viewer,"general") else [])
+            messages=[_message_view(r,viewer) for r in group["messages"]] if _group_can_view(group,viewer,"general") else [])
     perms=_group_permissions(group,viewer)
     channels=[]
-    for cid in ["general"]+list(group["channels"]):
+    for cid in ["general"]+sorted(group["channels"],key=lambda cid:(group["channels"][cid].get("category","").casefold(),group["channels"][cid].get("position",1000),cid)):
         if _group_can_view(group,viewer,cid):
             channels.append(_group_channel_snapshot(group,viewer,_group_channel(group,cid)))
     roles=sorted(group["roles"].values(),key=lambda role:(role["position"],role["id"]))
@@ -1109,9 +1323,12 @@ def group_snapshot(group, include_history=True, viewer=None):
         if not user_data.get(viewer,{}).get("hidden") and d and connections.get(name) is d.get("connection") and not d.get("hidden") and not d.get("appearance_username"):
             profiles[name]={"userId":d.get("user_id"),"displayName":d.get("display_name") or name}
     snapshot=dict(common,memberProfiles=profiles,members=sorted(group["members"],key=str.lower),
-        messages=list(group["messages"]) if _group_can_view(group,viewer,"general") else [],
+        messages=[_message_view(r,viewer) for r in group["messages"]] if _group_can_view(group,viewer,"general") else [],
         roles=roles,memberRoles={name:_group_role_ids(group,name)[1:] for name in sorted(group["members"],key=str.lower)},
         permissions=perms,channels=channels)
+    snapshot["favorites"]=[cid for cid in (chat_accounts.get(_account_id(viewer),{}).get("favorites",{}).get(group["id"],[])) if _group_can_view(group,viewer,cid)]
+    if perms["invite_members"]:
+        snapshot["inviteCodes"]=[row for row in group.get("invite_codes",{}).values() if row["expiresAt"]>time.time() and row["uses"]<row["maxUses"] and (viewer==group["owner"] or row["by"]==viewer)]
     if perms["manage_automod"]:
         snapshot["automod"]=dict(group["automod"])
     if perms["invite_members"]:
@@ -1269,21 +1486,31 @@ def _group_restore_settings(group,item):
         for row in raw_audit[-GROUP_MAX_AUDIT:]:
             if isinstance(row,dict):
                 group["audit"].append({key:row[key] for key in ("action","actor","target","timestamp","channelId") if key in row})
+    used={}
+    for cid,ch in group["channels"].items():
+        key=ch.get("category","").casefold()
+        taken=used.setdefault(key,set())
+        pos=item.get("channels",{}).get(cid,{}).get("position")
+        if not isinstance(pos,int) or isinstance(pos,bool) or not 1<=pos<=1000 or pos in taken:
+            pos=next(i for i in range(1,1001) if i not in taken)
+        taken.add(pos);ch["position"]=pos
+    codes=item.get("invite_codes",{})
+    group["invite_codes"]={code:row for code,row in codes.items() if isinstance(row,dict) and row.get("expiresAt",0)>time.time()} if isinstance(codes,dict) else {}
 
 def _group_state_settings(group):
     _group_init(group)
     return {"description":group["description"],"banner":group["banner"],"bannerColor":group["bannerColor"],
         "roles":group["roles"],"member_roles":group["member_roles"],
         "channels":{cid:dict(channel,messages=list(channel["messages"])) for cid,channel in group["channels"].items()},
-        "automod":group["automod"],"audit":list(group["audit"]),"bans":group["bans"],
+        "automod":group["automod"],"audit":list(group["audit"]),"bans":group["bans"],"invite_codes":group.get("invite_codes",{}),
         "timeouts":{name:item for name in list(group["timeouts"]) if (item:=_group_timeout(group,name))}}
 
-def chat_history_snapshot():
+def chat_history_snapshot(viewer=None):
     history = []
     for message_id in chat_message_order:
         record = chat_messages.get(message_id)
         if record and not record.get("deleted"):
-            history.append(_chat_payload(record, "chat"))
+            history.append(_chat_payload(record, "chat", viewer))
     return history
 
 def _serialize_state():
@@ -1340,7 +1567,8 @@ def _serialize_state():
             known.append({"username": username, "hwid": digest, "user_id": user_id})
 
     return {
-        "version": 5,
+        "version": 6,
+        "chat_accounts": chat_accounts,
         "groups": groups,
         "admin_profiles": profiles,
         "chat_messages": history,
@@ -1390,6 +1618,15 @@ def _load_state():
         print("state load failed:", exc)
         return
 
+    loaded_accounts=payload.get("chat_accounts",{}) if isinstance(payload,dict) else {}
+    if isinstance(loaded_accounts,dict):
+        for uid,row in list(loaded_accounts.items())[:20000]:
+            if isinstance(uid,str) and uid.isdigit() and isinstance(row,dict):
+                blocked=row.get("blocked",{});favorites=row.get("favorites",{})
+                chat_accounts[uid]={"blocked":{k:v for k,v in list(blocked.items())[:200] if isinstance(k,str) and k.isdigit() and isinstance(v,str)} if isinstance(blocked,dict) else {},
+                    "favorites":{k:[x for x in v[:24] if isinstance(x,str)] for k,v in list(favorites.items())[:20] if isinstance(k,str) and isinstance(v,list)} if isinstance(favorites,dict) else {},
+                    "status":_profile_text(row.get("status",""),80) or "","bio":_profile_text(row.get("bio",""),240) or "",
+                    "dm_peers":{k:v for k,v in list(row.get("dm_peers",{}).items())[:100] if isinstance(k,str) and k.isdigit() and isinstance(v,str)} if isinstance(row.get("dm_peers"),dict) else {}}
     loaded_banned = payload.get("banned_users") if isinstance(payload, dict) else None
     if isinstance(loaded_banned, list):
         for item in loaded_banned:
@@ -1697,8 +1934,9 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             "root_place_id": root_place_id,
             "place_id": place_id,
             "job_id": job_id,
-            "executor": executor_name or "",
-            "executor_version": executor_version or "",
+            "executor": "",
+            "executor_reported": False,
+            "executor_version": "",
             "device": device_type or "",
             "activity_hidden": bool(activity_hidden),
             "display_name": display_name or "",
@@ -1889,14 +2127,17 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
                 "rootPlaceId": root_place_id,
                 "placeId": place_id,
                 "jobId": job_id,
-                "executor": executor_name,
-                "executorVersion": executor_version,
+                "executor": "",
+                "executorReported": False,
+                "executorVersion": "",
                 "device": device_type,
                 "activityHidden": activity_hidden,
             }
         )
 
-        self.send({"type": "chat_history", "messages": chat_history_snapshot()})
+        _send_block_list(self)
+        self.send({"type":"profile_updated","profile":_profile(username)})
+        self.send({"type": "chat_history", "messages": chat_history_snapshot(username)})
         self.send({"type": "user_list", "users": get_user_list()})
         if is_admin:
             info = user_data.get(username, {})
@@ -1972,6 +2213,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         chat_message_order.append(message_id)
         _trim_chat_history()
         broadcast(_chat_payload(record, "chat"))
+        _mention_notifications(self.username,record['message'],message_id)
         schedule_state_save()
 
     def handle_edit_message(self, data):
@@ -2183,7 +2425,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             recipients=[name for name in group["members"] if _group_can_view(group,name,channel_id) and (channel_id=="general" or _group_features_v5(name))]
         elif scope.startswith("dm:"):
             target = find_online_username(scope[3:])
-            if not target or target == self.username:
+            if not target or target == self.username or _mutually_blocked(self.username,target):
                 return
             recipients = (target,)
         else:
@@ -2224,6 +2466,9 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         if not resolved_target:
             self.send_error_msg("User is not online", code="private_target_offline")
             return
+        if _mutually_blocked(self.username,resolved_target):
+            self.send_error_msg("Direct message unavailable",code="private_target_unavailable")
+            return
         if resolved_target == self.username:
             self.send_error_msg("Cannot send private message to yourself")
             return
@@ -2233,6 +2478,8 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
             self.send_error_msg("User is not online", code="private_target_offline")
             return
         send_to_user(self.username, payload)
+        _remember_dm_peer(self.username,resolved_target)
+        _remember_dm_peer(resolved_target,self.username)
         audit = {"from": self.username, "to": resolved_target, "message": "Direct message (content private)", "timestamp": stamp}
         admin_dm_history.append(audit)
         broadcast_admin({"type": "admin_dm", **audit})
@@ -2282,7 +2529,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         group_chats[group_id] = group
         for target in raw_members[:CONFIG["max_group_members"]]:
             resolved = find_online_username(target)
-            if resolved and resolved != self.username and resolved not in group["members"]:
+            if resolved and resolved != self.username and resolved not in group["members"] and not _mutually_blocked(self.username,resolved):
                 if len(group["members"]) + len(group["pending"]) >= CONFIG["max_group_members"]:
                     break
                 if sum(1 for item in group_chats.values() if resolved in item["members"] or resolved in item.get("pending", set())) >= CONFIG["max_groups_per_user"]:
@@ -2312,6 +2559,8 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         if sum(1 for item in group_chats.values() if target in item["members"] or target in item.get("pending",set()))>=CONFIG["max_groups_per_user"]:
             self.send_error_msg("Target group chat limit reached")
             return
+        if _mutually_blocked(self.username,target):
+            self.send_error_msg("Invitation unavailable",code="private_target_unavailable");return
         pending.add(target)
         send_to_user(target,{"type":"group_invite","group":group_snapshot(group,False)})
         _group_audit(group,"member_invite",self.username,target)
@@ -2561,6 +2810,10 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
                     self.send_error_msg("Unknown role or member in room access list",code="group_channel_invalid");return None
                 if value not in valid:valid.append(value)
             updates[field]=valid
+        if "position" in data:
+            pos=data["position"]
+            if not isinstance(pos,int) or isinstance(pos,bool) or not 0<=pos<=1000:return None
+            updates["position"]=pos
         return updates
 
     def handle_group_channel_create(self,data):
@@ -2573,6 +2826,12 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         cid=uuid.uuid4().hex[:12]
         if updates["private"] and self.username!=group["owner"] and self.username not in updates["memberNames"]:
             updates["memberNames"].append(self.username)
+        category=updates.get("category","").casefold()
+        used={c.get("position",0) for c in group["channels"].values() if c.get("category","").casefold()==category}
+        pos=updates.get("position")
+        if not pos or pos in used:
+            pos=next(i for i in range(1,1001) if i not in used)
+        updates["position"]=pos
         group["channels"][cid]=dict(updates,id=cid,messages=deque(maxlen=100))
         _group_audit(group,"channel_create",self.username,cid,cid)
         push_group_update(group);schedule_state_save()
@@ -2587,6 +2846,20 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         updates=self._group_channel_updates(group,data,channel)
         if updates is None:return
         if updates:
+            prior_category=channel.get("category","").casefold()
+            category=updates.get("category",channel.get("category","")).casefold()
+            others=[c for c in group["channels"].values() if c["id"]!=cid and c.get("category","").casefold()==category]
+            used={c.get("position",0) for c in others}
+            if category!=prior_category or "position" in updates:
+                pos=updates.get("position")
+                if not pos or category!=prior_category and pos in used:
+                    pos=next(i for i in range(1,1001) if i not in used)
+                elif category==prior_category:
+                    other=next((c for c in others if c.get("position")==pos),None)
+                    if other:
+                        if not _group_can_view(group,self.username,other["id"]):return
+                        other["position"]=channel.get("position",0)
+                updates["position"]=pos
             channel.update(updates)
             _group_audit(group,"channel_update",self.username,cid,cid)
             push_group_update(group);schedule_state_save()
@@ -2725,6 +2998,7 @@ class IntegrationHandler(tornado.websocket.WebSocketHandler):
         payload=dict(record,type="group_message" if channel_id=="general" else "group_channel_message",
             groupId=group["id"],groupName=group["name"],channelId=channel_id)
         _group_emit(group,payload,channel_id)
+        _mention_notifications(self.username,message,record["messageId"],group,channel_id)
         schedule_state_save()
 
     def _send_targeted_by_user_id(self, payload, target):
@@ -3066,6 +3340,8 @@ async def dispatch_message(client, data):
     if t in ("group_role_create","group_role_update","group_role_delete","group_member_roles","group_channel_create","group_channel_update","group_channel_delete","group_automod","group_moderate","group_invite_revoke") and not _group_features_v5(client.username):
         client.send_error_msg("Update NA Chat to manage servers and rooms",code="group_client_outdated")
         return
+    if t in ("set_user_blocked","get_block_list","profile_update","profile_get","message_reaction","message_pin","message_search","channel_favorite","group_invite_code_create","group_invite_code_revoke","group_invite_code_redeem"):
+        return _chat_extension(client,data)
     if t == "chat":
         client.handle_chat(data)
     elif t == "edit_message":
@@ -3082,14 +3358,20 @@ async def dispatch_message(client, data):
         info=_current_chat_session(client)
         enabled=data.get("enabled")
         if enabled is False:
+            changed=bool(info.get("executor") or info.get("executor_reported"))
             info["executor"]=""
-        elif enabled is True and isinstance(data.get("label"),str) and data["label"] in ("Lynx","Potassium","Volt","Madium","Real","Arceus X","Delta","Solara","Xeno","Other"):
-            if not _rate_allow(client,"label",6,10.0):
-                return
-            info["executor"]=data["label"]
-        else:
-            client.send_error_msg("Choose an executor label or turn sharing off",code="invalid_presence")
+            info["executor_reported"]=False
+            if changed:
+                push_presence()
             return
+        label=_reported_executor_label(data.get("label")) if enabled is True else None
+        if not label or info.get("hidden"):
+            client.send_error_msg("Executor sharing requires a valid reported label (1 to 40 characters) or must be turned off",code="invalid_presence")
+            return
+        if not _rate_allow(client,"label",6,10.0):
+            return
+        info["executor"]=label
+        info["executor_reported"]=True
         schedule_presence()
     elif t == "set_hidden":
         client.handle_set_hidden(data)
